@@ -1791,6 +1791,29 @@ extension NativeSessionAdapterTests {
         XCTAssertEqual(firstCapture.calls, 2, "A retained delegate cannot submit after its secure field is dismantled")
     }
 
+    func testVerbatimPathFieldSubmitsTheCurrentFieldEditorText() throws {
+        var draft = "/old", submitted: String?
+        let hosting = NSHostingView(rootView: NativeField(placeholder: "Path", id: "test.path.verbatim",
+            text: Binding(get: { draft }, set: { draft = $0 }),
+            onSubmit: { _ in submitted = draft }, verbatimInput: true))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 100),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = hosting
+        defer { window.contentView = nil; window.close() }
+        hosting.layoutSubtreeIfNeeded()
+        let field = try XCTUnwrap(descendants(hosting).compactMap { $0 as? NSTextField }.first)
+        XCTAssertTrue(window.makeFirstResponder(field))
+        let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        XCTAssertEqual(editor.enabledTextCheckingTypes, 0)
+        XCTAssertFalse(editor === window.fieldEditor(false, for: nil))
+
+        let expected = "/new/e\u{301}--with a space /"
+        editor.string = expected
+        editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        XCTAssertEqual(submitted.map { Array($0.utf8) }, Array(expected.utf8))
+    }
+
     func testNestedKeyPickerSelectionAndCancellationKeepDirtyParentThroughRefresh() async throws {
         try await nestedKeyPickerTeardownExercise(withCreation: false)
     }
@@ -2139,8 +2162,7 @@ extension NativeSessionAdapterTests {
         let exactCloseID = receipt.tab.value.map { "tab.close." + $0.id.uuidString }
         let nativeCloseChildren = ownedViews.filter { $0.identifier?.rawValue == exactCloseID && exactCloseID != nil }.count
         let exactCloseLabels = ownedViews.compactMap { $0 as? NSButton }.filter { $0.accessibilityIdentifier() == exactCloseID && exactCloseID != nil }.count
-        let exactMiddleChildren = ownedViews.filter { $0.identifier?.rawValue.hasPrefix("tab.middle.") == true }.count
-        print("weak-hosted-repro stage=\(stage) tabID=\(receipt.tab.identity) driverID=\(receipt.driver.identity) terminalID=\(receipt.terminal.identity) tabAlive=\(receipt.tab.value != nil) driverAlive=\(receipt.driver.value != nil) terminalAlive=\(terminal != nil) actualTerminalID=\(terminalID) terminalSuperview=\(superID) terminalWindow=\(windowID) exactOwnedWindow=\(terminal?.window === window && window != nil) fixedSessionsHidden=\(fixedSessions?.isHidden == true) retainedChildPages=\(retainedChildren) exactNativeCloseChildren=\(nativeCloseChildren) exactCloseLabels=\(exactCloseLabels) actualTabMiddleChildren=\(exactMiddleChildren) actualTabs=\(app.sessions.tabs.count) pageVault=\(app.workspacePage == .vault)")
+        print("weak-hosted-repro stage=\(stage) tabID=\(receipt.tab.identity) driverID=\(receipt.driver.identity) terminalID=\(receipt.terminal.identity) tabAlive=\(receipt.tab.value != nil) driverAlive=\(receipt.driver.value != nil) terminalAlive=\(terminal != nil) actualTerminalID=\(terminalID) terminalSuperview=\(superID) terminalWindow=\(windowID) exactOwnedWindow=\(terminal?.window === window && window != nil) fixedSessionsHidden=\(fixedSessions?.isHidden == true) retainedChildPages=\(retainedChildren) exactNativeCloseChildren=\(nativeCloseChildren) exactCloseLabels=\(exactCloseLabels) actualTabs=\(app.sessions.tabs.count) pageVault=\(app.workspacePage == .vault)")
     }
 }
 
@@ -3313,17 +3335,14 @@ extension NativeSessionAdapterTests {
             for id in ids {
                 let source = try XCTUnwrap(sources.first { $0.tabID == id })
                 let drop = try XCTUnwrap(drops.first { $0.before == id })
-                let tab = try XCTUnwrap(descendants(hosting).compactMap { $0 as? WorkspaceTabMiddleClickView }
-                    .first { $0.identifier?.rawValue == "tab.middle." + id.uuidString })
                 XCTAssertTrue(source.window === window); XCTAssertTrue(drop.window === window)
-                let titleRect = source.convert(source.bounds, to: nil), tabRect = tab.convert(tab.bounds, to: nil)
+                let titleRect = source.convert(source.bounds, to: nil)
                 let dropRect = drop.convert(drop.bounds, to: nil)
                 XCTAssertEqual(titleRect.width, 174, accuracy: 1); XCTAssertEqual(titleRect.height, 34, accuracy: 1)
                 XCTAssertGreaterThan(source.visibleRect.width, 0); XCTAssertGreaterThan(source.visibleRect.height, 0)
-                XCTAssertTrue(tabRect.insetBy(dx: -1, dy: -1).contains(titleRect), "Native source must cover this production title")
-                XCTAssertEqual(titleRect.minX, tabRect.minX + 10, accuracy: 1)
-                XCTAssertEqual(dropRect.minX, tabRect.minX, accuracy: 1); XCTAssertEqual(dropRect.maxX, tabRect.maxX, accuracy: 1)
-                XCTAssertEqual(dropRect.minY, tabRect.minY, accuracy: 1); XCTAssertEqual(dropRect.maxY, tabRect.maxY, accuracy: 1)
+                XCTAssertEqual(dropRect.width, 216, accuracy: 1); XCTAssertEqual(dropRect.height, 34, accuracy: 1)
+                XCTAssertTrue(dropRect.insetBy(dx: -1, dy: -1).contains(titleRect), "The drag source must stay inside its tab")
+                XCTAssertEqual(titleRect.minX, dropRect.minX + 10, accuracy: 1)
                 XCTAssertTrue(drop.owner?.registeredTargets.contains(where: { $0 === drop }) == true)
             }
             let end = try XCTUnwrap(drops.first { $0.before == nil })
@@ -3538,6 +3557,14 @@ extension NativeSessionAdapterTests {
         windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1))
 }
 
+@MainActor private final class WorkspaceDragTestWindow: WorkspaceWindow {
+    var dragEvents: [NSEvent] = []
+
+    override func performDrag(with event: NSEvent) {
+        dragEvents.append(event)
+    }
+}
+
 extension NativeSessionAdapterTests {
     func testUnifiedWindowChromeKeepsNativeButtonsAndMeasuredGutterAtThreeSizes() async throws {
         _ = NSApplication.shared
@@ -3711,7 +3738,7 @@ extension NativeSessionAdapterTests {
             location: .isolated(directory), sessionBuilder: f.builder, nativeCandidateBuilder: f.builder, preferencesDefaults: nil)
         _ = await app.reload()
         addTeardownBlock { await app.sessions.closeAll(); await app.files.closeForWindow(); try FileManager.default.removeItem(at: directory) }
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 650),
+        let window = WorkspaceDragTestWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 650),
             styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false; WorkspaceWindowChrome.configure(window)
         let hosting = NSHostingView(rootView: MainView(model: app)); window.contentView = hosting
@@ -3731,6 +3758,12 @@ extension NativeSessionAdapterTests {
         let state = try XCTUnwrap(drag.state)
         let fixed = state.interactiveFrames.filter { abs($0.width - 90) < 1 && abs($0.height - 34) < 1 }.sorted { $0.minX < $1.minX }
         let plus = try XCTUnwrap(state.interactiveFrames.first { abs($0.width - 30) < 1 && abs($0.height - 30) < 1 })
+        let blank = drag.convert(NSPoint(x: plus.maxX + 32, y: plus.midY), to: nil)
+        let event = try workspaceTabMouseEvent(.leftMouseDown, window: window, at: blank)
+        window.sendEvent(event)
+        XCTAssertEqual(window.dragEvents, [event], "A blank-strip mouse-down must reach AppKit's window drag")
+        XCTAssertFalse(drag.containsDragPoint(drag.convert(NSPoint(x: plus.midX, y: plus.midY), to: nil)))
+        XCTAssertFalse(drag.containsDragPoint(drag.convert(NSPoint(x: 10, y: plus.midY), to: nil)))
         let nativeButtons = [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton].compactMap { window.standardWindowButton($0) }
         XCTAssertEqual(nativeButtons.count, 3); XCTAssertTrue(window.titlebarAccessoryViewControllers.isEmpty)
         var root = hosting as NSView

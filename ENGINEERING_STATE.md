@@ -54,15 +54,13 @@
   - App 测试：`SessionControllerTests` 44/44（含分屏与隔离 `NSWindow` 重挂载）、`NativeSessionAdapterTests` 104/104、`DualPaneFilesTests` 20/20、`FilesControllerTests` 37/37、`FilesTransferTests` 19/19、`FilesAuthenticationTests` 21/21、`VaultDesktopTests` 9/9、`OpenLXSSHAppTests`（含多窗口测试，排除已知无宿主 `NSApp.currentEvent` 单测）通过。
 - **文档链接检查**：`README.md`、`README.en.md`、`docs/architecture.md`、`docs/user-guide.md`、`docs/adr/20261122-streamline-and-modern-keychain.md` 与本文件内部 Markdown 文件链接零断链。
 
-## 已知限制与历史既有测试项（原样保留）
+## 已知限制与测试记录
 
 - **未覆盖范围**：M1–M6 尚未连接真实远端 SSH/SFTP 服务器复测，也未在第二台 Mac 上做安装/升级人工回归；为保护本机真实 `Application Support` 数据，未直接启动未隔离的 `OpenLXSSH.app`。
 - **Keychain v2 升级说明**：从 2.0.4（v1 命名空间）升级至 2.5 的 v2（`org.openlxssh.credentials.v2`）时，旧凭据不静默迁移，且 SSH 连接弹窗为「仅本次使用，不保存」；升级后如需重新记住密码，在「保险箱」编辑对应主机并勾选「记住密码」；如需重新记住加密私钥口令，在「密钥与凭据」选择对应私钥并点击「记住口令…」/「重新记住口令…」。
-- **既有历史失败项（未改绿）**：
-  - `InitialDirectoryTests.testNativeOwnerWithoutSFTPDoesNotResolveOrSendAnyBytes`（1 项，始于 `9e405ad`）。
-  - `DualPaneFilesTests` 中 4 项旧计划审查用例。
-  - 无宿主运行环境下的 `OpenLXSSHAppTests.testWindowTabsMiddleClickBelongsOnlyToExactNativeTargetAndNoModifierOrEditor`（`NSApp.currentEvent` 断言）。
+- **应用回归**：移除了鼠标中键关闭标签及其测试。四项 SFTP 回归现已覆盖实际传输中心的最小窗口布局、原始路径字节与扫描取消、切换主机时拦截尚未提交的旧重命名。
+- **历史包测试失败**：`InitialDirectoryTests.testNativeOwnerWithoutSFTPDoesNotResolveOrSendAnyBytes`（始于 `9e405ad`）。
 
 ## 下一步
 
-- 在可用的隔离服务器和第二台 Mac 上复核 2.5 安装、升级、SSH 认证与 SFTP 传输，跟进上述两项应用回归失败。
+- 在可用的隔离服务器和第二台 Mac 上复核 2.5 安装、升级、SSH 认证与 SFTP 传输。

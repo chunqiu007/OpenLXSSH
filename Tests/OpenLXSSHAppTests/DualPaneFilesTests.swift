@@ -264,8 +264,29 @@ import OpenLXSSHFiles
         model.back(); await model.waitUntilCurrentWorkCompletes(); XCTAssertEqual(model.path, login)
         let rows = model.entries
         model.go(manualUTF8: "/missing"); await model.waitUntilCurrentWorkCompletes()
-        XCTAssertEqual(model.path, login); XCTAssertEqual(model.entries, rows); XCTAssertNotNil(model.issue)
+        XCTAssertEqual(model.path, login); XCTAssertEqual(model.entries, rows)
+        XCTAssertEqual(model.issue?.code, "files.notFound")
+        XCTAssertTrue(model.issue?.message.contains("/missing") == true)
         model.forward(); await model.waitUntilCurrentWorkCompletes(); XCTAssertEqual(model.path, try login.appending(child.name))
+    }
+    func testTypedRemotePathResolvesDirectoryFormsAndPreservesNameBytes() async throws {
+        let root = try fixture(), login = try RemotePath("/login")
+        let name = "name--with a space "
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("login/" + name), withIntermediateDirectories: true)
+        let model = try await remote(root, initial: login)
+        let destination = try login.appending(FileName(name))
+
+        model.go(manualUTF8: "./" + name + "//"); await model.waitUntilCurrentWorkCompletes()
+        XCTAssertEqual(model.path, destination); XCTAssertNil(model.issue)
+        model.go(manualUTF8: "~/"); await model.waitUntilCurrentWorkCompletes()
+        XCTAssertEqual(model.path, login); XCTAssertNil(model.issue)
+        model.go(manualUTF8: "/login/" + name + "/"); await model.waitUntilCurrentWorkCompletes()
+        XCTAssertEqual(model.path, destination); XCTAssertNil(model.issue)
+
+        model.go(manualUTF8: "/login/missing/child"); await model.waitUntilCurrentWorkCompletes()
+        XCTAssertEqual(model.issue?.code, "files.notFound")
+        XCTAssertTrue(model.issue?.message.contains("无法读取的路径段为 /login/missing。") == true)
+        XCTAssertEqual(model.path, destination)
     }
     func testRemoteAggregateDeleteCancellationAndStaleRootPreflightDoNotPartiallyDelete() async throws {
         let root = try fixture()
@@ -538,14 +559,12 @@ private actor DualPaneInitialDirectoryGate {
         addTeardownBlock { await model.close() }
         model.activate(); try await idle(model); return model
     }
-    private func remote(_ root: URL, services: [any RemoteFileService], riskGate: FilesOwnersGate? = nil,
-                        historyGate: FilesOwnersGate? = nil) async throws -> FilesController {
+    private func remote(_ root: URL, services: [any RemoteFileService], historyGate: FilesOwnersGate? = nil) async throws -> FilesController {
         let model = FilesController(connector: FilesOwnersConnector(services: services), idleTimeout: nil,
-            beforeOperationRiskDelivery: { if let riskGate { try? await riskGate.suspend() } },
             beforeHistoryRemovalSnapshot: { if let historyGate { try? await historyGate.suspend() } },
             localBrowserRoot: root)
         addTeardownBlock {
-            await riskGate?.release(); await historyGate?.release()
+            await historyGate?.release()
             await model.closeForWindow()
         }
         model.show(host: HostConfiguration(name: "original local substitute", address: "never-connected.invalid", username: "fixture"))
@@ -834,17 +853,30 @@ private actor DualPaneInitialDirectoryGate {
         XCTAssertEqual(trace.lstatRequests, [RemotePath.root.bytes, RemotePath.root.bytes, source.bytes, RemotePath.root.bytes, RemotePath.root.bytes, source.bytes])
         XCTAssertEqual(trace.lstatRequests.filter { $0 == source.bytes }.count, 2, "Both stale operations consumed the exact raw source, never a rewritten display name")
     }
-    func testRemoteRiskDeliverySuspendedAcrossHostSwitchCannotCommitOldRename() async throws {
+    func testRemoteRenameWithLatePreflightResponseCannotCommitAfterHostSwitch() async throws {
         let root = try root(), gate = FilesOwnersGate(), service = try FilesOwnersService(root: root, remoteRisks: true)
+        let newRoot = try self.root(), newService = try FilesOwnersService(root: newRoot)
         try Data("original".utf8).write(to: root.appendingPathComponent("same"))
-        let model = try await remote(root, services: [service], riskGate: gate)
+        try Data("other host".utf8).write(to: newRoot.appendingPathComponent("same"))
+        let model = try await remote(root, services: [service, newService])
+        addTeardownBlock { await gate.release() }
         let target = try XCTUnwrap(model.captureTarget([entry("same", model.entries)]))
+        await service.pauseRenameFinalStat(source: try RemotePath("/same"), destination: try RemotePath("/wrong"), gate: gate)
         model.rename(name: try FileName("wrong"), conflict: .fail, target: target)
         try await boundary { await gate.hasArrived }
-        model.show(host: HostConfiguration(name: "new", address: "another-never.invalid", username: "next"))
-        await gate.release(); try await idle(model)
-        await noMutations(service); XCTAssertNil(model.pendingRisk); XCTAssertNil(model.riskID)
+        let newHost = HostConfiguration(name: "new", address: "another-never.invalid", username: "next")
+        model.show(host: newHost)
+        await gate.release(); await model.waitUntilCurrentWorkCompletes()
+        XCTAssertEqual(model.state, .disconnected)
+        XCTAssertEqual(model.selectedHost?.id, newHost.id)
+        model.connect(.init(primary: .manual(.init(utf8: "")))); await model.waitUntilCurrentWorkCompletes()
+        XCTAssertEqual(model.state, .ready)
+        await noMutations(service); await noMutations(newService)
+        XCTAssertNil(model.issue)
         XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("same")), Data("original".utf8))
+        XCTAssertEqual(try Data(contentsOf: newRoot.appendingPathComponent("same")), Data("other host".utf8))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("wrong").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: newRoot.appendingPathComponent("wrong").path))
     }
     func testRemoteLateDeletePlanAfterHostSwitchCannotPublishOrMutate() async throws {
         let root = try root(), gate = FilesOwnersGate(), service = try FilesOwnersService(root: root)
@@ -1060,7 +1092,10 @@ private actor FilesOwnersService: RemoteFileService {
     nonisolated let capabilities: FileServiceCapabilities
     private let base: LocalFileService
     private var listGate: FilesOwnersGate?
+    private var mkdirGate: FilesOwnersGate?
     private var removeGate: FilesOwnersGate?
+    private var renamePreflight: (source: RemotePath, destination: RemotePath, gate: FilesOwnersGate)?
+    private var checkedRenameDestination = false
     private var partialDelete = false
     private var didRemove = false
     private(set) var mutations = 0
@@ -1070,6 +1105,11 @@ private actor FilesOwnersService: RemoteFileService {
             exclusiveCreate: true, noReplace: .atomicLocal, canAttemptAtomicReplace: true)
     }
     func pauseNextList(_ gate: FilesOwnersGate) { listGate = gate }
+    func pauseNextMkdir(_ gate: FilesOwnersGate) { mkdirGate = gate }
+    func pauseRenameFinalStat(source: RemotePath, destination: RemotePath, gate: FilesOwnersGate) {
+        renamePreflight = (source, destination, gate)
+        checkedRenameDestination = false
+    }
     func configurePartialDelete(gate: FilesOwnersGate) { partialDelete = true; removeGate = gate }
     func initialDirectory(token: CancellationToken) async throws -> RemotePath { try await base.initialDirectory(token: token) }
     func list(_ p: RemotePath, token: CancellationToken) async throws -> [DirectoryEntry] {
@@ -1077,14 +1117,30 @@ private actor FilesOwnersService: RemoteFileService {
         if partialDelete && didRemove { throw FileServiceError(.io, operation: "files-owner-refresh-after-partial") }
         return try await base.list(p, token: token)
     }
-    func lstat(_ p: RemotePath, token: CancellationToken) async throws -> FileAttributes { try await base.lstat(p, token: token) }
+    func lstat(_ p: RemotePath, token: CancellationToken) async throws -> FileAttributes {
+        if p == renamePreflight?.destination { checkedRenameDestination = true }
+        let attributes = try await base.lstat(p, token: token)
+        if let preflight = renamePreflight, checkedRenameDestination, p == preflight.source {
+            renamePreflight = nil
+            // Simulate metadata read before cancellation and delivered afterward.
+            try await preflight.gate.suspend()
+        }
+        return attributes
+    }
     func fstat(_ h: FileHandleID, token: CancellationToken) async throws -> FileAttributes? { try await base.fstat(h, token: token) }
     func open(_ p: RemotePath, mode: OpenMode, token: CancellationToken) async throws -> FileHandleID { try await base.open(p, mode: mode, token: token) }
     func read(_ h: FileHandleID, maxBytes: Int, token: CancellationToken) async throws -> Data { try await base.read(h, maxBytes: maxBytes, token: token) }
     func write(_ h: FileHandleID, data: Data, token: CancellationToken) async throws -> Int { try await base.write(h, data: data, token: token) }
     func finish(_ h: FileHandleID, token: CancellationToken) async throws { try await base.finish(h, token: token) }
     func closeHandle(_ h: FileHandleID) async throws { try await base.closeHandle(h) }
-    func mkdir(_ p: RemotePath, token: CancellationToken) async throws { mutations += 1; try await base.mkdir(p, token: token) }
+    func mkdir(_ p: RemotePath, token: CancellationToken) async throws {
+        if let gate = mkdirGate {
+            mkdirGate = nil
+            try await gate.suspend()
+        }
+        mutations += 1
+        try await base.mkdir(p, token: token)
+    }
     func rename(_ s: RemotePath, to d: RemotePath, mode: RenameMode, token: CancellationToken) async throws { mutations += 1; try await base.rename(s, to: d, mode: mode, token: token) }
     func commit(_ s: RemotePath, to d: RemotePath, request: CommitRequest, token: CancellationToken) async throws { mutations += 1; try await base.commit(s, to: d, request: request, token: token) }
     func remove(_ p: RemotePath, directory: Bool, token: CancellationToken) async throws {
@@ -1381,35 +1437,48 @@ private struct FilesLayoutStatePane: View {
     }
 }
 
-// Uses the existing logical raw-name service backed by real UUID-named files. This is not a
-// physical invalid-UTF8 APFS filename or real SFTP claim, and the original 44 tests stay intact.
 @MainActor final class FilesTransferPlanRawAppTests: XCTestCase {
-    func testRawDirectoryDownloadReviewPreservesInvalidUTF8RootAndCancelIsZeroMutation() async throws {
+    func testRawDirectoryDownloadReadsExactInvalidUTF8NameAndCanCancelBeforeAdmission() async throws {
         let root = try AppDataLocation.canonical(FileManager.default.temporaryDirectory).appendingPathComponent("OpenLXSSH-PlanRaw-" + UUID().uuidString)
         let remote = root.appendingPathComponent("remote"), target = root.appendingPathComponent("target")
         try FileManager.default.createDirectory(at: remote, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
         let raw = try FileName(bytes: Data([255, 32, 65, 10])), backing = try RawNameRemoteFileService(root: remote, rawName: raw)
+        let scanGate = FilesOwnersGate()
         try await backing.install(Data("backing".utf8))
-        let service = FilesPlanRawTreeService(base: backing)
+        let service = FilesPlanRawTreeService(base: backing, scanGate: scanGate)
         let model = FilesController(connector: FilesPlanRawConnector(service: service), idleTimeout: nil)
-        addTeardownBlock { await model.closeForWindow(); try FileManager.default.removeItem(at: root) }
+        addTeardownBlock {
+            await scanGate.release()
+            await model.closeForWindow()
+            try FileManager.default.removeItem(at: root)
+        }
         model.show(host: HostConfiguration(name: "logical raw, not SSH", address: "never-connected.invalid", username: "fixture"))
         await model.waitUntilCurrentWorkCompletes(); model.connect(.init(primary: .manual(.init(utf8: ""))))
         await model.waitUntilCurrentWorkCompletes(); XCTAssertEqual(model.state, .ready)
         let context = try model.transferContext(upload: false)
-        let prepared = try await model.enqueueDownloads(model.entries, to: target, context: context).value
-        XCTAssertTrue(prepared.isEmpty)
-        let review = try XCTUnwrap(model.transferPlanReview)
-        XCTAssertTrue(review.canConfirm)
-        XCTAssertTrue(review.plan.requests[0].sourceManifest?.entries.contains { $0.path.name?.bytes == raw.bytes } == true)
-        let before = await backing.trace(); XCTAssertEqual(before.mutations, 0)
-        let snapshot = await model.manager.snapshot(); XCTAssertTrue(snapshot.jobs.isEmpty)
-        model.cancelTransferPlan(ownerID: review.id); await model.waitUntilTransferPlanDrained()
-        model.browse(.root); await model.waitUntilCurrentWorkCompletes()
-        XCTAssertThrowsError(try model.enqueueDownloads(model.entries, to: target, context: context))
+        let admission = try model.enqueueDownloads(model.entries, to: target, context: context)
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !(await scanGate.hasArrived) {
+            guard .now < deadline else { return XCTFail("Directory preparation did not inspect the raw child name") }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(model.transferPlanPhase, .preparing)
+        let before = await backing.trace()
+        XCTAssertEqual(before.listResponses, [[raw.bytes]])
+        XCTAssertTrue(before.lstatRequests.contains(try RemotePath.root.appending(raw).bytes))
+        let preparing = await model.manager.snapshot()
+        XCTAssertTrue(preparing.jobs.isEmpty)
+        model.cancelTransferPlan()
+        await scanGate.release()
+        let result = await admission.result
+        guard case .failure(let failure) = result else { return XCTFail("Cancelled preparation admitted a transfer") }
+        XCTAssertEqual((failure as? FileServiceError)?.kind, .cancelled)
+        await model.waitUntilTransferPlanDrained()
+        let drained = await model.manager.snapshot()
+        XCTAssertTrue(drained.jobs.isEmpty)
+        XCTAssertTrue(model.canTransfer)
         let after = await backing.trace(); XCTAssertEqual(after.mutations, 0)
-        XCTAssertTrue(after.lstatRequests.contains(try RemotePath.root.appending(raw).bytes))
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: target.path).isEmpty)
     }
 }
@@ -1418,7 +1487,8 @@ private actor FilesPlanRawTreeService: RemoteFileService {
     let base: RawNameRemoteFileService
     private let tree = try! RemotePath("/tree")
     private let directory = FileAttributes(kind: .directory, permissions: 0o700, modifiedSeconds: 1, identity: "logical-tree")
-    init(base: RawNameRemoteFileService) { self.base = base }
+    private var scanGate: FilesOwnersGate?
+    init(base: RawNameRemoteFileService, scanGate: FilesOwnersGate) { self.base = base; self.scanGate = scanGate }
     private func mapped(_ path: RemotePath) throws -> RemotePath {
         let components = try FilesLocalPaths.components(path)
         guard components.first == (try? FileName("tree")) else { throw FileServiceError(.notFound, operation: "raw-tree-boundary") }
@@ -1431,7 +1501,12 @@ private actor FilesPlanRawTreeService: RemoteFileService {
     }
     func lstat(_ path: RemotePath, token: CancellationToken) async throws -> FileAttributes {
         try token.check(); if path == .root || path == tree { return directory }
-        return try await base.lstat(mapped(path), token: token)
+        let attributes = try await base.lstat(mapped(path), token: token)
+        if let gate = scanGate {
+            scanGate = nil
+            try await gate.suspend()
+        }
+        return attributes
     }
     func fstat(_ handle: FileHandleID, token: CancellationToken) async throws -> FileAttributes? { try await base.fstat(handle, token: token) }
     func open(_ path: RemotePath, mode: OpenMode, token: CancellationToken) async throws -> FileHandleID { try await base.open(mapped(path), mode: mode, token: token) }
@@ -1455,101 +1530,143 @@ private actor FilesPlanRawConnector: FilesConnecting {
     }
 }
 
-@MainActor final class FilesPlanPanelHeightTests: XCTestCase {
-    private func fixture(issue: Bool) async throws -> FilesController {
-        let root = try AppDataLocation.canonical(FileManager.default.temporaryDirectory).appendingPathComponent("OpenLXSSH-PlanHeight-" + UUID().uuidString)
-        let source = root.appendingPathComponent("source"), target = root.appendingPathComponent("target")
-        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
-        let service = try LocalFileService(root: target)
-        let model = FilesController(connector: FilesPlanRawConnector(service: service), idleTimeout: nil)
-        addTeardownBlock { await model.closeForWindow(); try FileManager.default.removeItem(at: root) }
-        model.show(host: HostConfiguration(name: "owned panel fixture", address: String(repeating: "long-endpoint-", count: 16) + ".invalid", username: "fixture"))
-        await model.waitUntilCurrentWorkCompletes(); model.connect(.init(primary: .manual(.init(utf8: ""))))
-        await model.waitUntilCurrentWorkCompletes(); XCTAssertEqual(model.state, .ready)
-        var urls: [URL] = []
-        for index in 0..<6 {
+@MainActor final class FilesTransferCenterLayoutTests: XCTestCase {
+    private func fixture(pauseTransfer: FilesOwnersGate? = nil) async throws -> (app: AppModel, source: URL, target: URL) {
+        let root = try AppDataLocation.canonical(FileManager.default.temporaryDirectory)
+            .appendingPathComponent("OpenLXSSH-AppTests-TransferCenter-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("LocalFilesFixture"), target = root.appendingPathComponent("target")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+        let location = AppDataLocation.isolated(root)
+        let repository = AppRepository(location: location)
+        let host = HostConfiguration(name: "Transfer center fixture", address: "never-connected.invalid", username: "fixture")
+        try await repository.apply([.insertHost(host)])
+        let service = try FilesOwnersService(root: target)
+        if let pauseTransfer { await service.pauseNextMkdir(pauseTransfer) }
+        let app = AppModel(repository: repository, location: location, filesConnector: FilesPlanRawConnector(service: service))
+        addTeardownBlock {
+            await pauseTransfer?.release()
+            await app.files.closeForWindow()
+            try await repository.close()
+        }
+        _ = await app.reload()
+        app.selectedHostID = host.id
+        app.showWorkspace(.sftp)
+        let files = app.files
+        await files.waitUntilCurrentWorkCompletes()
+        files.connect(.init(primary: .manual(.init(utf8: ""))))
+        await files.waitUntilCurrentWorkCompletes()
+        XCTAssertEqual(files.state, .ready)
+        return (app, source, target)
+    }
+
+    private func longDirectories(in source: URL) throws -> [URL] {
+        try (0..<6).map { index in
             let url = source.appendingPathComponent("root-\(index)-" + String(repeating: "long-name-", count: 18))
             try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
-            if issue { try FileManager.default.createSymbolicLink(atPath: url.appendingPathComponent("rejected-" + String(repeating: "link-", count: 35)).path, withDestinationPath: ".") }
-            urls.append(url)
+            return url
         }
-        let result = try await model.enqueueUploads(urls, context: model.transferContext(upload: true)).value
-        XCTAssertTrue(result.isEmpty)
-        let review = try XCTUnwrap(model.transferPlanReview)
-        XCTAssertEqual(review.plan.requests.count, 6); XCTAssertEqual(review.canConfirm, !issue)
-        if issue { XCTAssertEqual(review.plan.issues.count, 6) }
-        return model
     }
-    private func verify(model: FilesController, expanded: Bool, issue: Bool) async throws {
+
+    private func verifyLayout(app: AppModel, hasPreparationError: Bool) async throws {
         _ = NSApplication.shared
-        let window = NSWindow(contentRect: NSRect(x: 50, y: 50, width: 920, height: 580), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        let size = NSSize(width: 920, height: 580)
+        let window = WorkspaceWindow(contentRect: NSRect(origin: NSPoint(x: -5000, y: -5000), size: size),
+            styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: 920, height: 580))
-        var observedFrames: [String: CGRect] = [:]
-        let controller = NSHostingController(rootView: FilesTransferPlanPanel(model: model, initiallyExpanded: expanded) { observedFrames = $0 })
-        let panel = controller.view
-        panel.translatesAutoresizingMaskIntoConstraints = false
-        // Use the product's exact native split host, without pretending these empty contents
-        // cover the full local/remote browser page, App root or task UI.
-        let split = FilesNativeSplitView(left: Color.clear, right: Color.clear, defaults: nil)
-        split.translatesAutoresizingMaskIntoConstraints = false
-        let tasks = NSView(); tasks.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(panel); container.addSubview(split); container.addSubview(tasks)
-        window.contentView = container
-        defer { window.contentView = nil; window.close() }
-        NSLayoutConstraint.activate([
-            panel.leadingAnchor.constraint(equalTo: container.leadingAnchor), panel.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            panel.topAnchor.constraint(equalTo: container.topAnchor, constant: 49),
-            split.leadingAnchor.constraint(equalTo: container.leadingAnchor), split.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            split.topAnchor.constraint(equalTo: panel.bottomAnchor),
-            tasks.leadingAnchor.constraint(equalTo: container.leadingAnchor), tasks.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            tasks.topAnchor.constraint(equalTo: split.bottomAnchor), tasks.heightAnchor.constraint(equalToConstant: 250),
-            tasks.bottomAnchor.constraint(equalTo: container.bottomAnchor)
-        ])
-        let height = panel.heightAnchor.constraint(equalToConstant: 250); height.isActive = true
-        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
-        repeat {
-            container.layoutSubtreeIfNeeded(); panel.layoutSubtreeIfNeeded()
-            height.constant = controller.sizeThatFits(in: NSSize(width: 920, height: 580)).height
-            container.layoutSubtreeIfNeeded(); panel.layoutSubtreeIfNeeded(); split.layoutSubtreeIfNeeded()
-            if observedFrames["summary"] != nil && observedFrames["cancel"] != nil && observedFrames["confirm"] != nil { break }
-            try await Task.sleep(for: .milliseconds(10))
-        } while ContinuousClock.now < deadline
-        print("PLAN_PANEL_MEASURE expanded=\(expanded) issue=\(issue) fitting=\(panel.fittingSize) panel=\(panel.frame) split=\(split.frame) regions=\(observedFrames)")
-        XCTAssertEqual(container.bounds.size, NSSize(width: 920, height: 580))
-        XCTAssertFalse(window.isVisible)
-        XCTAssertLessThanOrEqual(panel.frame.height, 180, "Inline plan must leave a usable split viewport with the 250-point task reservation")
-        XCTAssertGreaterThanOrEqual(split.frame.height, 100)
-        XCTAssertGreaterThanOrEqual(split.leftHost.frame.height, 100); XCTAssertGreaterThanOrEqual(split.rightHost.frame.height, 100)
-        let panelScreen = window.convertToScreen(panel.convert(panel.bounds, to: nil))
-        let contentScreen = window.convertToScreen(container.convert(container.bounds, to: nil))
-        for id in ["summary", "cancel", "confirm"] {
-            let frame = try XCTUnwrap(observedFrames[id], "Actual SwiftUI layout region \(id) must exist")
-            XCTAssertGreaterThan(frame.width, 0); XCTAssertGreaterThan(frame.height, 0)
-            XCTAssertTrue(panel.bounds.insetBy(dx: -1, dy: -1).contains(frame), "\(id) must remain inside the actual panel: \(frame) / \(panel.bounds)")
-            XCTAssertTrue(panelScreen.width <= contentScreen.width && panelScreen.height <= contentScreen.height)
-            XCTAssertTrue(container.bounds.contains(panel.convert(frame, to: container)), "\(id) must remain inside the 580-point owned content")
+        WorkspaceWindowChrome.configure(window)
+        let hosting = NSHostingView(rootView: MainView(model: app))
+        hosting.sizingOptions = []
+        window.contentView = hosting
+        // The hosting view extends under the titlebar, so the frame sets its full height.
+        window.setFrame(NSRect(origin: window.frame.origin, size: size), display: false)
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil; window.close() }
+
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+
+        func layout(expanded: Bool) async throws -> (split: NSSplitView, close: NSButton?, issueButtons: [NSButton]) {
+            let deadline = ContinuousClock.now + .seconds(3)
+            var observed = ""
+            repeat {
+                hosting.layoutSubtreeIfNeeded()
+                let views = descendants(hosting).filter { !$0.isHiddenOrHasHiddenAncestor }
+                let buttons = views.compactMap { $0 as? NSButton }
+                let close = buttons.first { $0.identifier?.rawValue == "transfers.hide" }
+                let issues = buttons.filter { $0.identifier?.rawValue == "issue.dismiss" }
+                let split = views.first(where: { $0.identifier?.rawValue == "files.panes.split" }) as? NSSplitView
+                observed = "host \(hosting.bounds), split \(String(describing: split?.bounds)), close \(close != nil), issue buttons \(issues.count)"
+                if let split, abs(hosting.bounds.width - size.width) < 1, abs(hosting.bounds.height - size.height) < 1, split.bounds.height >= 100,
+                   (close != nil) == expanded, !hasPreparationError || !issues.isEmpty {
+                    return (split, close, issues)
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            } while .now < deadline
+            XCTFail("Transfer center did not reach expected layout (expanded: \(expanded)): \(observed)")
+            throw FileServiceError(.timeout, operation: "test-transfer-center-layout")
         }
-        let viewport = try XCTUnwrap(observedFrames["detailsViewport"])
-        XCTAssertGreaterThan(viewport.height, 0); XCTAssertLessThanOrEqual(viewport.height, 80)
-        XCTAssertTrue(panel.bounds.contains(viewport))
-        let content = try XCTUnwrap(observedFrames["detailsContent"])
-        if expanded { XCTAssertGreaterThan(content.height, viewport.height, "Long roots/issues must scroll instead of growing the panel") }
+
+        let compact = try await layout(expanded: false)
+        let compactHeight = compact.split.bounds.height
+        XCTAssertGreaterThan(compactHeight, 300)
+        app.showTransferTasks()
+        let expanded = try await layout(expanded: true)
+        let close = try XCTUnwrap(expanded.close)
+        XCTAssertTrue(expanded.split === compact.split)
+        XCTAssertGreaterThan(compactHeight - expanded.split.bounds.height, 180)
+        XCTAssertTrue(expanded.split.arrangedSubviews.allSatisfy { $0.bounds.height >= 100 })
+        XCTAssertTrue(hosting.bounds.contains(close.convert(close.bounds, to: hosting)))
+        if hasPreparationError {
+            let splitInWindow = expanded.split.convert(expanded.split.bounds, to: nil)
+            XCTAssertTrue(expanded.issueButtons.contains { button in
+                let rect = button.convert(button.bounds, to: nil)
+                return !rect.isEmpty && rect.maxY < splitInWindow.minY
+                    && hosting.bounds.contains(button.convert(button.bounds, to: hosting))
+            }, "The transfer center's error must remain accessible below the file browser")
+        }
+        close.performClick(nil)
+        let restored = try await layout(expanded: false)
+        XCTAssertFalse(app.files.tasksVisible)
+        XCTAssertEqual(restored.split.bounds.height, compactHeight, accuracy: 1)
     }
-    func testActualPanelCollapsedAndExpandedLongRootsKeepsSummaryAndActionsIn580Window() async throws {
-        let model = try await fixture(issue: false)
-        try await verify(model: model, expanded: false, issue: false)
-        try await verify(model: model, expanded: true, issue: false)
-        XCTAssertEqual(model.transferPlanPhase, .ready)
-        XCTAssertTrue(model.transferSnapshot.jobs.isEmpty)
+
+    func testLongDirectoryBatchQueuesAutomaticallyAndTransferCenterFitsMinimumWindow() async throws {
+        let transferGate = FilesOwnersGate()
+        let (app, source, _) = try await fixture(pauseTransfer: transferGate)
+        let directories = try longDirectories(in: source)
+        let files = app.files
+        let ids = try await files.enqueueUploads(directories, context: files.transferContext(upload: true)).value
+        XCTAssertEqual(ids.count, directories.count)
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !(await transferGate.hasArrived) {
+            guard .now < deadline else { return XCTFail("Queued directory transfers did not begin writing") }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let jobs = files.transferSnapshot.jobs
+        XCTAssertEqual(Set(jobs.map(\.id)), Set(ids))
+        XCTAssertEqual(Set(jobs.compactMap { $0.request.source.path.name?.bytes }), Set(directories.map { Data($0.lastPathComponent.utf8) }))
+        try await verifyLayout(app: app, hasPreparationError: false)
     }
-    func testActualPanelExpandedLongIssuesIsBoundedWithDisabledConfirmationAndNoJobs() async throws {
-        let model = try await fixture(issue: true)
-        try await verify(model: model, expanded: false, issue: true)
-        try await verify(model: model, expanded: true, issue: true)
-        XCTAssertFalse(try XCTUnwrap(model.transferPlanReview).canConfirm)
-        XCTAssertTrue(model.transferSnapshot.jobs.isEmpty)
+
+    func testLongPreparationErrorFitsMinimumWindowWithoutAdmittingJobs() async throws {
+        let (app, source, target) = try await fixture()
+        let directories = try longDirectories(in: source)
+        let linkName = "rejected-" + String(repeating: "link-", count: 35)
+        for directory in directories {
+            try FileManager.default.createSymbolicLink(atPath: directory.appendingPathComponent(linkName).path, withDestinationPath: ".")
+        }
+        let files = app.files
+        let admission = try files.enqueueUploads(directories, context: files.transferContext(upload: true))
+        guard case .failure(let failure) = await admission.result else { return XCTFail("Unsafe batch must be rejected before admission") }
+        XCTAssertEqual((failure as? FileServiceError)?.kind, .symbolicLink)
+        XCTAssertEqual(files.transferPreparationIssue?.code, "files.symbolicLink")
+        XCTAssertTrue(files.transferPreparationIssue?.message.contains(linkName) == true)
+        XCTAssertNil(files.transferPlanPhase)
+        let snapshot = await files.manager.snapshot()
+        XCTAssertTrue(snapshot.jobs.isEmpty)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: target.path).isEmpty)
+        try await verifyLayout(app: app, hasPreparationError: true)
     }
 }
-

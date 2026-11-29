@@ -230,8 +230,9 @@ struct FilesNavigationBar: View {
             }.buttonStyle(.borderless).font(.system(size: 11, weight: .medium))
 
             if editing {
-                NativeField(placeholder: "绝对路径", id: prefix + ".path", text: $draft, focusRequest: pathFocusRequest,
-                    onSubmit: { _ in go(draft); editing = false }, onCancel: { draft = ""; editing = false }, onFocus: onActivate, borderless: true)
+                NativeField(placeholder: "输入目录路径", id: prefix + ".path", text: $draft, focusRequest: pathFocusRequest,
+                    onSubmit: { _ in if enabled { go(draft); editing = false } },
+                    onCancel: { draft = ""; editing = false }, onFocus: onActivate, borderless: true, verbatimInput: true)
                     .frame(height: 24)
                     .padding(.horizontal, 8)
                     .background(DesktopStyle.well, in: RoundedRectangle(cornerRadius: 7))
@@ -266,7 +267,7 @@ struct FilesNavigationBar: View {
                 Image(systemName: editing ? "xmark" : "pencil").frame(width: 22, height: 22)
             }
             .buttonStyle(.borderless).font(.system(size: 11))
-            .disabled(path == nil).accessibilityLabel("编辑绝对路径")
+            .disabled(path == nil || (!enabled && !editing)).accessibilityLabel("编辑目录路径")
         }.padding(.horizontal, 12).padding(.bottom, 8)
     }
     private var crumbs: [RemotePath] {
@@ -319,7 +320,7 @@ struct DualFilesEntryTable: NSViewRepresentable {
         context.coordinator.parent = self
         context.coordinator.updateColumnBounds()
         if context.coordinator.rows != entries { context.coordinator.rows = entries; table.reloadData() }
-        let indexes = IndexSet(entries.indices.filter { selected.contains(entries[$0].name) })
+        let indexes = selected.isEmpty ? IndexSet() : IndexSet(entries.indices.filter { selected.contains(entries[$0].name) })
         if table.selectedRowIndexes != indexes { table.selectRowIndexes(indexes, byExtendingSelection: false) }
     }
     @MainActor final class Coordinator: FilesTableLayoutOwner, @MainActor NSTableViewDataSource {

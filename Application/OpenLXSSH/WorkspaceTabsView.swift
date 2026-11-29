@@ -403,6 +403,7 @@ struct WorkspaceTabBar: View {
                             : (hoveredFixedID == id ? DesktopStyle.hoverTab(terminal: model.workspacePage.sessionID != nil) : .clear),
                             in: RoundedRectangle(cornerRadius: DesktopStyle.cornerRadius))
                 .overlay(RoundedRectangle(cornerRadius: DesktopStyle.cornerRadius).stroke(focusedFixedID == id ? DesktopStyle.barForeground : (active ? Color.white.opacity(0.14) : .clear), lineWidth: 1).allowsHitTesting(false))
+                .contentShape(Rectangle())
         }.buttonStyle(.plain).fixedSize(horizontal: true, vertical: false).focused($focusedFixedID, equals: id)
             .onHover { hoveredFixedID = $0 ? id : (hoveredFixedID == id ? nil : hoveredFixedID) }
             .accessibilityLabel(title).accessibilityIdentifier(id).accessibilityAddTraits(model.workspacePage == page ? .isSelected : []).workspaceChromeControl()
@@ -488,17 +489,6 @@ private struct WorkspaceTabFrames: PreferenceKey {
     static let defaultValue: [UUID: CGRect] = [:]
     static func reduce(value: inout [UUID: CGRect], nextValue: () -> [UUID: CGRect]) { value.merge(nextValue(), uniquingKeysWith: { _, new in new }) }
 }
-private struct TabMiddleClickTarget: NSViewRepresentable {
-    let tabID: UUID
-    let close: () -> Void
-    func makeNSView(context: Context) -> WorkspaceTabMiddleClickView {
-        let view = WorkspaceTabMiddleClickView(); view.closeAction = close
-        view.identifier = NSUserInterfaceItemIdentifier("tab.middle." + tabID.uuidString)
-        return view
-    }
-    func updateNSView(_ view: WorkspaceTabMiddleClickView, context: Context) { view.closeAction = close }
-}
-
 private struct WorkspaceSessionTab: View {
     let tab: SessionTab
     let controller: SessionController
@@ -530,7 +520,7 @@ private struct WorkspaceSessionTab: View {
     private var helpText: String {
         let endpoint = tab.host.map { $0.username + "@" + $0.vaultEndpoint } ?? ""
         return [controller.displayTitle(for: tab), endpoint, tab.status,
-                tab.displayMetadata.configurationNotice(actual: tab.host), "中键关闭此标签"].joined(separator: "\n")
+                tab.displayMetadata.configurationNotice(actual: tab.host)].joined(separator: "\n")
     }
     private var statusDotColor: Color {
         switch tab.state {
@@ -587,7 +577,6 @@ private struct WorkspaceSessionTab: View {
                 .allowsHitTesting(false)
         )
         .onHover { hovered = $0 }
-        .overlay(TabMiddleClickTarget(tabID: tab.id, close: close).accessibilityHidden(true))
         .help(helpText)
         .accessibilityValue(tab.status + (tab.displayMetadata.isDeleted ? "；保存配置已删除" : ""))
     }

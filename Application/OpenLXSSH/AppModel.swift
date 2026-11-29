@@ -54,32 +54,6 @@ struct WorkspaceTabViewport: Equatable {
     func contains(_ frame: CGRect) -> Bool { frame.minX >= visibleRect.minX && frame.maxX <= visibleRect.maxX }
 }
 
-/// A tab-local transparent hit target. All primary/right/modifier events fall through
-/// to the existing SwiftUI buttons, drag and context menu. No event monitor is installed.
-@MainActor final class WorkspaceTabMiddleClickView: NSView {
-    var closeAction: (() -> Void)?
-    private var pressed = false
-    func owns(_ event: NSEvent) -> Bool {
-        guard event.type == .otherMouseDown || event.type == .otherMouseUp,
-              event.buttonNumber == 2, event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
-              let window, event.window === window, window.attachedSheet == nil,
-              NSApp.modalWindow == nil, !isHiddenOrHasHiddenAncestor else { return false }
-        return bounds.contains(convert(event.locationInWindow, from: nil))
-    }
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        guard let event = NSApp.currentEvent, owns(event), bounds.contains(convert(point, from: superview)) else { return nil }
-        return self
-    }
-    override func otherMouseDown(with event: NSEvent) { pressed = owns(event) }
-    override func otherMouseUp(with event: NSEvent) {
-        let closes = pressed && owns(event)
-        pressed = false
-        if closes { closeAction?() }
-    }
-    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); pressed = false }
-    override var acceptsFirstResponder: Bool { false }
-}
-
 /// Only NSWindow's built-in non-secret frame autosave is persisted. Screen recovery
 /// is pure geometry so missing displays and malformed frames can be tested in isolation.
 enum MainWindowFramePreferences {

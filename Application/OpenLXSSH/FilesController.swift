@@ -131,8 +131,6 @@ struct FilesHistoryRemovalReview: Identifiable, Sendable {
     let beforeHistoryRemovalSnapshot: (@Sendable () async -> Void)?
     let pathPicker = FilesPathPicker()
     let localService: @Sendable (Int32) throws -> any RemoteFileService
-    /// Nil in production; deterministic scheduling at the worker → MainActor mailbox boundary.
-    private let beforeOperationRiskDelivery: (@Sendable () async -> Void)?
     let connector: any FilesConnecting
     @ObservationIgnored var trustEnvironment: SessionEnvironment?
     let scheduler: TransferScheduler
@@ -168,7 +166,6 @@ struct FilesHistoryRemovalReview: Identifiable, Sendable {
 
     init(connector: any FilesConnecting, idleTimeout: Duration? = .seconds(60), healthInterval: Duration? = .seconds(30),
          localService: @escaping @Sendable (Int32) throws -> any RemoteFileService = { try LocalFileService(rootDirectoryDescriptor: $0) },
-         beforeOperationRiskDelivery: (@Sendable () async -> Void)? = nil,
          beforeHistoryRemovalSnapshot: (@Sendable () async -> Void)? = nil,
          localBrowserRoot: URL? = nil,
          localBrowserValidation: (@Sendable () throws -> Void)? = nil,
@@ -177,7 +174,6 @@ struct FilesHistoryRemovalReview: Identifiable, Sendable {
         self.connector = connector; self.idleTimeout = idleTimeout; self.healthInterval = healthInterval; self.localService = localService
         self.initialPath = initialPath
         localBrowser = LocalBrowserModel(root: localBrowserRoot, validateBoundary: localBrowserValidation)
-        self.beforeOperationRiskDelivery = beforeOperationRiskDelivery
         self.beforeHistoryRemovalSnapshot = beforeHistoryRemovalSnapshot
         let scheduler = TransferScheduler(maxConcurrentChunks: 2); self.scheduler = scheduler
         manager = TransferManager(engine: SafeTransferEngine(scheduler: scheduler), idleTimeout: idleTimeout, executionMode: .direct)

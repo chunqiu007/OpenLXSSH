@@ -116,6 +116,7 @@ public actor SafeFileOperations {
                     }
                     evidence = confirmation
                 }
+                try token.check()
                 try await service.commit(source, to: target, request: CommitRequest(mode: expected == nil ? .noReplace : .replaceExisting,
                     expectedTarget: expected, expectedContentSHA256: digest, acceptNonCASOverwriteRisk: expected != nil,
                     serverConfirmation: evidence), token: token)

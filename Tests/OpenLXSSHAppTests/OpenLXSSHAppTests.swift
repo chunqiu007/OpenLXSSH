@@ -976,7 +976,7 @@ extension OpenLXSSHAppTests {
         for _ in 0..<9 { app.requestSession(hostID: host.id, mode: .newSession); await app.sessions.selectedTab?.preparation?.value }
         let ids = app.sessions.tabs.map(\.id)
         app.showWorkspace(.session(ids[0]))
-        let window = WindowTabsEventWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 160), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 160), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.setFrameOrigin(NSPoint(x: -5000, y: -5000))
         let hosting = NSHostingView(rootView: WorkspaceTabBar(model: app))
@@ -987,8 +987,8 @@ extension OpenLXSSHAppTests {
         func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
         try await settleWindowTabs(window) { !descendants(hosting).compactMap { $0 as? NSScrollView }.isEmpty }
         let scroll = try XCTUnwrap(descendants(hosting).compactMap { $0 as? NSScrollView }.first)
-        func tabView(_ id: UUID) throws -> WorkspaceTabMiddleClickView {
-            try XCTUnwrap(descendants(hosting).compactMap { $0 as? WorkspaceTabMiddleClickView }.first { $0.identifier?.rawValue == "tab.middle." + id.uuidString })
+        func tabView(_ id: UUID) throws -> WorkspaceTabDropView {
+            try XCTUnwrap(descendants(hosting).compactMap { $0 as? WorkspaceTabDropView }.first { $0.before == id })
         }
         func fullyVisible(_ id: UUID) throws -> Bool {
             let tab = try tabView(id), rect = tab.convert(tab.bounds, to: scroll.contentView)
@@ -1051,88 +1051,6 @@ extension OpenLXSSHAppTests {
         }
         let noScreen = MainWindowFramePreferences.recoveredFrame(.zero, visibleFrames: [])
         XCTAssertEqual(noScreen.size, MainWindowFramePreferences.minimumSize)
-    }
-
-    func testWindowTabsMiddleClickBelongsOnlyToExactNativeTargetAndNoModifierOrEditor() async throws {
-        _ = NSApplication.shared
-        let window = WindowTabsEventWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 200), styleMask: [.titled], backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        defer { window.contentView = nil; window.orderOut(nil) }
-        let root = try XCTUnwrap(window.contentView)
-        let a = WorkspaceTabMiddleClickView(frame: NSRect(x: 120, y: 100, width: 160, height: 34))
-        let b = WorkspaceTabMiddleClickView(frame: NSRect(x: 290, y: 100, width: 160, height: 34))
-        let editor = NSTextField(string: "editor"), fixed = NSButton(title: "fixed", target: nil, action: nil)
-        editor.frame = NSRect(x: 120, y: 30, width: 220, height: 26); fixed.frame = NSRect(x: 0, y: 100, width: 100, height: 34)
-        let nativeViews: [NSView] = [fixed, editor, a, b]
-        nativeViews.forEach { root.addSubview($0) }
-        var aClosed = 0, bClosed = 0; a.closeAction = { aClosed += 1 }; b.closeAction = { bClosed += 1 }
-        func event(_ type: NSEvent.EventType, point: NSPoint, flags: NSEvent.ModifierFlags = []) throws -> NSEvent {
-            let base = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: flags, timestamp: 1, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0))
-            guard type == .otherMouseDown || type == .otherMouseUp else { return base }
-            let cg = try XCTUnwrap(base.cgEvent)
-            cg.setIntegerValueField(.mouseEventButtonNumber, value: 2)
-            let screen = window.convertPoint(toScreen: point)
-            let height = NSScreen.screens.first?.frame.maxY ?? 0
-            cg.location = CGPoint(x: screen.x, y: height - screen.y)
-            let initial = try XCTUnwrap(NSEvent(cgEvent: cg))
-            let location = cg.location
-            cg.location = CGPoint(x: location.x + point.x - initial.locationInWindow.x, y: location.y + initial.locationInWindow.y - point.y)
-            let middle = try XCTUnwrap(NSEvent(cgEvent: cg))
-            XCTAssertEqual(middle.windowNumber, window.windowNumber)
-            XCTAssertEqual(middle.locationInWindow.x, point.x, accuracy: 0.1)
-            XCTAssertEqual(middle.locationInWindow.y, point.y, accuracy: 0.1)
-            return middle
-        }
-        let point = a.convert(NSPoint(x: 50, y: 15), to: nil)
-        let down = try event(.otherMouseDown, point: point), up = try event(.otherMouseUp, point: point)
-        print("WindowTabs middle public facts: button=\(down.buttonNumber) windowMatches=\(down.window === window) input=\(point) actual=\(down.locationInWindow) local=\(a.convert(down.locationInWindow, from: nil)) hidden=\(a.isHiddenOrHasHiddenAncestor) modal=\(NSApp.modalWindow != nil) sheet=\(window.attachedSheet != nil)")
-        XCTAssertEqual(down.buttonNumber, 2); XCTAssertTrue(a.owns(down)); XCTAssertFalse(b.owns(down))
-        a.otherMouseDown(with: down); a.otherMouseUp(with: up); XCTAssertEqual(aClosed, 1); XCTAssertEqual(bClosed, 0)
-        for flags in [NSEvent.ModifierFlags.command, .control, .option, .shift] {
-            let modified = try event(.otherMouseDown, point: point, flags: flags)
-            XCTAssertFalse(a.owns(modified)); a.otherMouseDown(with: modified); a.otherMouseUp(with: up)
-        }
-        XCTAssertFalse(a.owns(try event(.leftMouseDown, point: point))); XCTAssertFalse(a.owns(try event(.rightMouseDown, point: point)))
-        for view in [editor, fixed, b] as [NSView] {
-            let outside = view.convert(NSPoint(x: 10, y: 10), to: nil)
-            XCTAssertFalse(a.owns(try event(.otherMouseDown, point: outside)))
-        }
-        a.otherMouseDown(with: down); a.otherMouseUp(with: try event(.otherMouseUp, point: NSPoint(x: 10, y: 10)))
-        a.isHidden = true; XCTAssertFalse(a.owns(down)); a.otherMouseDown(with: down); a.otherMouseUp(with: up)
-        XCTAssertEqual(aClosed, 1); XCTAssertEqual(bClosed, 0); XCTAssertFalse(a.acceptsFirstResponder)
-        XCTAssertEqual(editor.stringValue, "editor")
-        a.isHidden = false
-        try await settleWindowTabs(window)
-        let parentPoint = a.convert(NSPoint(x: 50, y: 15), to: a.superview)
-        XCTAssertFalse(a.bounds.contains(parentPoint), "The test must exercise parent coordinates, not accidental local bounds")
-        XCTAssertNil(a.hitTest(parentPoint), "No current middle event must fall through")
-        var hitMiddle = false, ordinaryFellThrough = false
-        var routedTypes: [NSEvent.EventType] = []
-        window.observeEvent = { current, resolvedHit in
-            routedTypes.append(current.type)
-            XCTAssertTrue(NSApp.currentEvent === current, "NSApplication dispatch must establish this exact event, not a previous event")
-            XCTAssertTrue(current.window === window)
-            XCTAssertEqual(current.windowNumber, window.windowNumber)
-            guard current.window === window else { return }
-            let point = a.convert(current.locationInWindow, from: nil)
-            let parent = a.convert(point, to: a.superview)
-            if current.type == .otherMouseDown || current.type == .otherMouseUp { XCTAssertEqual(current.buttonNumber, 2) }
-            if current.type == .otherMouseDown {
-                XCTAssertTrue(resolvedHit === a, "The owning window must resolve the real child hit target")
-                hitMiddle = a.hitTest(parent) === a
-            }
-            if current.type == .leftMouseUp { ordinaryFellThrough = a.hitTest(parent) == nil }
-        }
-        // App-local dispatch only: do not post to the global event stream or replace currentEvent.
-        NSApp.sendEvent(down); NSApp.sendEvent(up)
-        XCTAssertTrue(hitMiddle, "Exact window middle event must hit the owned child using parent coordinates")
-        XCTAssertEqual(aClosed, 2); XCTAssertEqual(bClosed, 0)
-        let leftUp = try event(.leftMouseUp, point: point)
-        NSApp.sendEvent(leftUp)
-        XCTAssertTrue(ordinaryFellThrough); XCTAssertEqual(aClosed, 2)
-        XCTAssertEqual(routedTypes, [.otherMouseDown, .otherMouseUp, .leftMouseUp], "All three exact events must reach only the owned window")
-        window.observeEvent = nil
-        print("WindowTabs owned NSApplication dispatch: routed=\(routedTypes.count) exactMiddleHit=\(hitMiddle) primaryFallThrough=\(ordinaryFellThrough) closeA=\(aClosed) closeB=\(bClosed)")
     }
 
     func testWindowTabsIsolatedPreferencesDoNotUseGlobalFrameAutosaveOrRestoreConnections() async throws {
@@ -1603,18 +1521,6 @@ private actor AppModelFilesConnector: FilesConnecting {
     func cancel() { state = .disconnected(nil); onState?(token, state) }
     func closeTab() { state = .closed; terminal.releaseResources(); onState?(token, state) }
 }
-@MainActor private final class WindowTabsEventWindow: NSWindow {
-    var observeEvent: ((NSEvent, NSView?) -> Void)?
-    override func sendEvent(_ event: NSEvent) {
-        if let contentView {
-            let point = contentView.convert(event.locationInWindow, from: nil)
-            let parentPoint = contentView.convert(point, to: contentView.superview)
-            observeEvent?(event, contentView.hitTest(parentPoint))
-        }
-        super.sendEvent(event)
-    }
-}
-
 @MainActor private final class RecordingRouter: SessionRouting {
     var requests: [SessionRequest] = []
     var closeCount = 0

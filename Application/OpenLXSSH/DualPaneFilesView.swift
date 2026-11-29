@@ -162,34 +162,38 @@ struct DualPaneFilesView: View {
     }
 
     private var localPane: some View {
-        VStack(spacing: 0) {
+        let rows = local.visibleEntries
+        return VStack(spacing: 0) {
             VStack(spacing: 0) {
-                paneHeader(title: "本地文件", subtitle: nil, filter: $local.filter, hidden: $local.showsHidden, localSide: true)
+                paneHeader(title: "本地文件", subtitle: nil, filter: $local.filter, hidden: $local.showsHidden, localSide: true,
+                           hasSelection: rows.contains { local.selection.contains($0.name) })
                 FilesNavigationBar(path: local.path, back: local.history.backward != nil, forward: local.history.forward != nil,
                     up: local.canGoUp, enabled: !local.loading, prefix: "files.local", go: local.go, backward: local.back,
                     forwardAction: local.forward, parent: local.up, refresh: local.refresh, navigate: { local.navigate($0) },
                     onActivate: { activeSearchPane = .local })
             }.background(DesktopStyle.panel)
             Divider().overlay(DesktopStyle.border)
-            browserTable(localSide: true)
-            browserFooter(localSide: true)
+            browserTable(localSide: true, entries: rows)
+            browserFooter(localSide: true, entries: rows)
         }.background(DesktopStyle.background)
     }
 
     private var remotePane: some View {
-        VStack(spacing: 0) {
+        let rows = files.state == .ready ? remoteRows : []
+        return VStack(spacing: 0) {
             if files.state == .ready {
                 VStack(spacing: 0) {
                     paneHeader(title: files.selectedHost?.name ?? "远端文件",
                         subtitle: files.selectedHost.map { $0.username + "@" + $0.vaultEndpoint },
-                        filter: $remoteFilter, hidden: $remoteHidden, localSide: false)
+                        filter: $remoteFilter, hidden: $remoteHidden, localSide: false,
+                        hasSelection: rows.contains { remoteSelection.contains($0.name) })
                     FilesNavigationBar(path: files.path, back: files.navigationHistory.backward != nil, forward: files.navigationHistory.forward != nil,
                         up: files.path != .root, enabled: !files.busy, prefix: "files.remote", go: files.go,
                         backward: files.back, forwardAction: files.forward, parent: { files.browse(files.path.parent) },
                         refresh: { files.browse(files.path) }, navigate: files.browse, onActivate: { activeSearchPane = .remote })
                 }.background(DesktopStyle.panel)
                 Divider().overlay(DesktopStyle.border)
-                browserTable(localSide: false)
+                browserTable(localSide: false, entries: rows)
             } else {
                 ScrollView {
                     FilesConnectionPanelView(
@@ -209,16 +213,17 @@ struct DualPaneFilesView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             if files.state == .ready || files.issue != nil || files.transferPreparationIssue != nil || !files.lastDeleteReports.isEmpty {
-                browserFooter(localSide: false)
+                browserFooter(localSide: false, entries: rows)
             }
         }.background(DesktopStyle.background)
     }
 
-    private func paneHeader(title: String, subtitle: String?, filter: Binding<String>, hidden: Binding<Bool>, localSide: Bool) -> some View {
+    private func paneHeader(title: String, subtitle: String?, filter: Binding<String>, hidden: Binding<Bool>, localSide: Bool,
+                            hasSelection: Bool) -> some View {
         FilesPaneHeaderView(
             title: title, subtitle: subtitle, filter: filter, hidden: hidden, localSide: localSide,
             focusRequest: localSide ? localSearchFocusRequest : remoteSearchFocusRequest,
-            canTransferSelected: files.canTransfer && !(localSide ? local.selectedEntries.isEmpty : selectedRemote.isEmpty) && local.path != nil,
+            canTransferSelected: files.canTransfer && hasSelection && local.path != nil,
             canNewDirectory: localSide ? !local.loading : (files.state == .ready && !files.busy),
             canDisconnect: files.state != .disconnected,
             canProbe: files.state == .ready && !files.busy,
@@ -233,11 +238,12 @@ struct DualPaneFilesView: View {
         )
     }
 
-    private func browserTable(localSide: Bool) -> some View {
-        let entries = localSide ? local.visibleEntries : remoteRows
+    private func browserTable(localSide: Bool, entries: [DirectoryEntry]) -> some View {
         let loading = localSide ? local.loading : files.busy
-        let content = localSide ? local.contentState : FilesBrowserContentState.resolve(loading: loading,
-            hasSnapshot: !files.navigationHistory.paths.isEmpty, readFailed: files.readFailed, total: files.entries.count, visible: entries.count)
+        let content = FilesBrowserContentState.resolve(loading: loading,
+            hasSnapshot: localSide ? local.path != nil : !files.navigationHistory.paths.isEmpty,
+            readFailed: localSide ? local.readFailed : files.readFailed,
+            total: localSide ? local.entries.count : files.entries.count, visible: entries.count)
         return FilesBrowserTableView(
             entries: entries,
             selected: localSide ? $local.selection : $remoteSelection,
@@ -257,17 +263,16 @@ struct DualPaneFilesView: View {
         )
     }
 
-    private func browserFooter(localSide: Bool) -> some View {
-        let visible = localSide ? local.visibleEntries : remoteRows
+    private func browserFooter(localSide: Bool, entries: [DirectoryEntry]) -> some View {
         let selection = localSide ? local.selection : remoteSelection
-        let selectedCount = visible.count { selection.contains($0.name) }
+        let selectedCount = selection.isEmpty ? 0 : entries.count { selection.contains($0.name) }
         return FilesBrowserFooterView(
             localSide: localSide,
             showSelectionBar: localSide || files.state == .ready,
-            visibleCount: visible.count,
+            visibleCount: entries.count,
             selectedCount: selectedCount,
             readyToTransfer: files.canTransfer && selectedCount > 0 && local.path != nil,
-            showStaleReadWarning: (localSide ? local.readFailed : files.readFailed) && (localSide ? !local.visibleEntries.isEmpty : files.state == .ready && !remoteRows.isEmpty),
+            showStaleReadWarning: (localSide ? local.readFailed : files.readFailed) && !entries.isEmpty,
             deleteReports: localSide ? local.deleteReports : files.lastDeleteReports,
             showingReports: localSide ? $showingLocalReports : $showingRemoteReports,
             issue: localSide ? local.issue : (files.transferPreparationIssue ?? files.issue),

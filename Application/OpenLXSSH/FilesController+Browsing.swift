@@ -36,9 +36,7 @@ extension FilesController {
     func load(_ path: RemotePath, serviceID: UUID, hostID: String, generation: UInt64, historyIndex: Int? = nil) async throws {
         do {
             let snapshot = try await manager.withServiceOperation(serviceID: serviceID, hostID: hostID) { service, token in
-                try await Self.inspectDirectory(service, path: path, token: token)
-                let attr = try await service.lstat(path, token: token)
-                guard attr.kind == .directory else { throw FileServiceError(attr.kind == .symbolicLink ? .symbolicLink : .conflict, operation: "browse-kind", path: path) }
+                let attr = try await Self.inspectDirectory(service, path: path, token: token)
                 let rows = try await service.list(path, token: token)
                 guard Set(rows.map(\.name)).count == rows.count else { throw FileServiceError(.protocolFailure, operation: "duplicate-listing") }
                 return FilesDirectorySnapshot(attributes: attr, entries: rows.sorted { $0.name.bytes.lexicographicallyPrecedes($1.name.bytes) })
@@ -52,8 +50,11 @@ extension FilesController {
     }
 
     func go(manualUTF8: String) {
-        do { browse(manualUTF8.isEmpty ? path : try RemotePath(manualUTF8)) }
-        catch { issue = .files(error) }
+        do {
+            browse(try FilesNavigationPath.resolve(manualUTF8, current: path, login: navigationHistory.paths.first))
+        } catch {
+            issue = .invalidDirectoryPath
+        }
     }
 
     func browse(_ path: RemotePath) { browse(path, historyIndex: nil) }
@@ -61,7 +62,9 @@ extension FilesController {
     private func browse(_ path: RemotePath, historyIndex: Int?) {
         cancelPathSelection()
         discardDeleteBatch(); discardDeleteReview()
-        startOperation { [self] id, host, generation in try await load(path, serviceID: id, hostID: host, generation: generation, historyIndex: historyIndex) }
+        startOperation(issueForError: { .directoryRead($0, path: path, localSide: false) }) { [self] id, host, generation in
+            try await load(path, serviceID: id, hostID: host, generation: generation, historyIndex: historyIndex)
+        }
     }
 
     func back() { if let target = navigationHistory.backward { browse(target.path, historyIndex: target.index) } }
@@ -74,7 +77,8 @@ extension FilesController {
         do { browse(try path.appending(entry.name)) } catch { issue = .files(error) }
     }
 
-    private func startOperation(revision: UUID = UUID(), _ body: @escaping @MainActor (UUID, String, UInt64) async throws -> Void) {
+    private func startOperation(revision: UUID = UUID(), issueForError: @escaping (Error) -> AppIssue = AppIssue.files,
+                                _ body: @escaping @MainActor (UUID, String, UInt64) async throws -> Void) {
         guard operation == nil, connection == nil, closeTask == nil, windowTask == nil, !admissionFrozen, !terminating, !windowClosing,
               let id = serviceID, let host = selectedHost, state == .ready else { return }
         let current = generation, slot = UUID(), managerLifetime = lifetime, manager = manager, lease = sessionLease
@@ -94,7 +98,7 @@ extension FilesController {
             }
             catch {
                 guard lifetime == managerLifetime, generation == current, operationID == slot, !Task.isCancelled else { return }
-                issue = .files(error)
+                issue = issueForError(error)
                 if let failure = error as? FileServiceError, let lease {
                     retireFailedSession(failure, serviceID: id, lease: lease,
                         manager: manager, lifetime: managerLifetime, generation: current)
@@ -114,8 +118,7 @@ extension FilesController {
         startOperation { [self] id, host, current in
             let destination = try parent.appending(name)
             try await manager.withServiceOperation(serviceID: id, hostID: host) { service, token in
-                try await Self.inspectDirectory(service, path: parent, token: token)
-                guard try await service.lstat(parent, token: token) == target.parentAttributes else {
+                guard try await Self.inspectDirectory(service, path: parent, token: token) == target.parentAttributes else {
                     throw FileServiceError(.raceDetected, operation: "remote-mkdir-parent-changed", path: parent)
                 }
                 try await service.mkdir(destination, token: token)
@@ -124,13 +127,18 @@ extension FilesController {
         }
     }
 
-    private static func inspectDirectory(_ service: any RemoteFileService, path: RemotePath, token: CancellationToken) async throws {
-        var current = RemotePath.root
-        for bytes in path.bytes.dropFirst().split(separator: 47) {
-            current = try current.appending(FileName(bytes: Data(bytes)))
+    private static func inspectDirectory(_ service: any RemoteFileService, path: RemotePath, token: CancellationToken) async throws -> FileAttributes {
+        func directory(at current: RemotePath) async throws -> FileAttributes {
             let attributes = try await service.lstat(current, token: token)
             guard attributes.kind == .directory else { throw FileServiceError(attributes.kind == .symbolicLink ? .symbolicLink : .conflict, operation: "browse-component", path: current) }
+            return attributes
         }
+        var parent = RemotePath.root
+        for bytes in path.bytes.dropFirst().split(separator: 47).dropLast() {
+            parent = try parent.appending(FileName(bytes: Data(bytes)))
+            _ = try await directory(at: parent)
+        }
+        return try await directory(at: path)
     }
 
     func rename(_ entry: DirectoryEntry, name: FileName, conflict: ConflictDecision) {

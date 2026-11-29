@@ -20,6 +20,22 @@ import OpenLXSSHCore
     }
 }
 
+@MainActor class WorkspaceWindow: NSWindow {
+    weak var chromeDragRegion: WorkspaceChromeDragView?
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown,
+           isMovable, !styleMask.contains(.fullScreen),
+           attachedSheet == nil, NSApp.modalWindow == nil,
+           chromeDragRegion?.containsDragPoint(event.locationInWindow) == true {
+            if !isKeyWindow { makeKeyAndOrderFront(nil) }
+            performDrag(with: event)
+            return
+        }
+        super.sendEvent(event)
+    }
+}
+
 @Observable @MainActor final class WorkspaceWindowChromeState {
     private(set) var leadingInset: CGFloat = 8
     private(set) var topSafeInset: CGFloat = 0
@@ -222,25 +238,21 @@ struct WorkspaceWindowDragRegion: NSViewRepresentable {
 
 @MainActor final class WorkspaceChromeDragView: NSView {
     weak var state: WorkspaceWindowChromeState?
+    private weak var workspaceWindow: WorkspaceWindow?
     override var isFlipped: Bool { true }
-    override var acceptsFirstResponder: Bool { false }
 
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        guard NSApp.currentEvent?.type == .leftMouseDown,
-              let window,
-              window.attachedSheet == nil,
-              NSApp.modalWindow == nil,
-              state?.canDrag(at: convert(point, from: superview), in: bounds.intersection(visibleRect)) == true else {
-            return nil
-        }
-        return self
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if workspaceWindow?.chromeDragRegion === self { workspaceWindow?.chromeDragRegion = nil }
+        workspaceWindow = window as? WorkspaceWindow
+        workspaceWindow?.chromeDragRegion = self
     }
 
-    override func mouseDown(with event: NSEvent) {
-        guard event.type == .leftMouseDown,
-              window?.attachedSheet == nil,
-              NSApp.modalWindow == nil else { return }
-        window?.performDrag(with: event)
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func containsDragPoint(_ pointInWindow: NSPoint) -> Bool {
+        !isHiddenOrHasHiddenAncestor
+            && state?.canDrag(at: convert(pointInWindow, from: nil), in: bounds.intersection(visibleRect)) == true
     }
 }
 
@@ -766,7 +778,9 @@ private struct RetainedPageRoot: View {
     }
 
     func setPageAppearance(_ name: NSAppearance.Name?) {
-        appearance = name.flatMap { NSAppearance(named: $0) }
+        if appearance?.name != name {
+            appearance = name.flatMap { NSAppearance(named: $0) }
+        }
         let scheme: ColorScheme? = name == .darkAqua ? .dark : name == .aqua ? .light : nil
         if pageAppearance?.scheme != scheme {
             pageAppearance?.scheme = scheme
@@ -803,22 +817,19 @@ private struct RetainedPageRoot: View {
         let responder = window.firstResponder
         let nativeView = responder as? NSView
         // A field editor is window-owned, not a descendant of its NSTextField.
-        let editingField = allDescendants
-            .compactMap { $0 as? NSTextField }
-            .first { $0.currentEditor() === responder && responder != nil }
+        let editingField: NSTextField?
+        if let editor = responder as? NSTextView, editor.isFieldEditor,
+           let field = editor.delegate as? NSTextField, field.isDescendant(of: self) {
+            editingField = field
+        } else {
+            editingField = nil
+        }
         if nativeView?.isDescendant(of: self) == true || editingField != nil {
             window.endEditing(for: editingField ?? self)
             if window.firstResponder === responder {
                 _ = window.makeFirstResponder(nil)
             }
         }
-    }
-
-    private var allDescendants: [NSView] {
-        func descendants(_ view: NSView) -> [NSView] {
-            [view] + view.subviews.flatMap(descendants)
-        }
-        return descendants(self)
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -942,9 +953,11 @@ struct NativeField: NSViewRepresentable {
     var onCancel: (() -> Void)? = nil
     var onFocus: (() -> Void)? = nil
     var borderless = false
+    var verbatimInput = false
 
     func makeCoordinator() -> Coordinator {
         let value = Coordinator($text)
+        value.verbatimInput = verbatimInput
         value.onSubmit = onSubmit
         value.onCancel = onCancel
         value.onFocus = onFocus
@@ -953,6 +966,14 @@ struct NativeField: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSTextField {
         let view = FocusableNativeTextField(string: text)
+        if verbatimInput {
+            let cell = VerbatimTextFieldCell(textCell: text)
+            cell.isEditable = true
+            cell.isBezeled = true
+            cell.isScrollable = true
+            cell.sendsActionOnEndEditing = true
+            view.cell = cell
+        }
         view.identifier = NSUserInterfaceItemIdentifier(id)
         view.placeholderString = placeholder
         view.delegate = context.coordinator
@@ -974,7 +995,11 @@ struct NativeField: NSViewRepresentable {
         context.coordinator.onSubmit = onSubmit
         context.coordinator.onCancel = onCancel
         context.coordinator.onFocus = onFocus
-        if view.stringValue != text {
+        context.coordinator.verbatimInput = verbatimInput
+        let needsUpdate = verbatimInput
+            ? view.currentEditor() == nil && !view.stringValue.utf8.elementsEqual(text.utf8)
+            : view.stringValue != text
+        if needsUpdate {
             view.stringValue = text
         }
         (view as? FocusableNativeTextField)?.requestFocus(focusRequest)
@@ -993,6 +1018,7 @@ struct NativeField: NSViewRepresentable {
         var onSubmit: ((Bool) -> Void)?
         var onCancel: (() -> Void)?
         var onFocus: (() -> Void)?
+        var verbatimInput = false
 
         init(_ text: Binding<String>) {
             self.text = text
@@ -1022,11 +1048,30 @@ struct NativeField: NSViewRepresentable {
             if commandSelector == #selector(NSResponder.insertNewline(_:))
                 || commandSelector == #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)),
                let onSubmit {
+                if verbatimInput {
+                    text.wrappedValue = textView.string
+                }
                 onSubmit(NSApp.currentEvent?.modifierFlags.contains(.shift) == true)
                 return true
             }
             return false
         }
+    }
+}
+
+@MainActor private final class VerbatimTextFieldCell: NSTextFieldCell {
+    private lazy var editor: NSTextView = {
+        let view = NSTextView(frame: .zero)
+        view.isFieldEditor = true
+        return view
+    }()
+
+    override func fieldEditor(for controlView: NSView) -> NSTextView? { editor }
+
+    override func setUpFieldEditorAttributes(_ textObj: NSText) -> NSText {
+        let editor = super.setUpFieldEditorAttributes(textObj)
+        (editor as? NSTextView)?.enabledTextCheckingTypes = 0
+        return editor
     }
 }
 

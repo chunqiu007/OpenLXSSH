@@ -274,6 +274,26 @@ enum FileDisplay {
     }
 }
 extension AppIssue {
+    static var invalidDirectoryPath: AppIssue {
+        AppIssue(code: "files.invalidPath", message: "目录路径无效。可输入以 / 开头的绝对路径、相对于当前目录的路径，或以 ~/ 开头的路径。前往上级目录请使用上箭头。")
+    }
+
+    static func directoryRead(_ error: Error, path: RemotePath, localSide: Bool) -> AppIssue {
+        guard let failure = error as? FileServiceError else { return files(error) }
+        let location = localSide ? "本地" : "远端 SFTP"
+        let requested = FileDisplay.path(path)
+        let message: String
+        switch failure.kind {
+        case .notFound: message = "\(location)找不到目录 \(requested)。请核对路径和大小写。"
+        case .permissionDenied: message = "没有权限读取\(location)目录 \(requested)。"
+        case .symbolicLink: message = "\(location)路径 \(requested) 包含符号链接。请输入实际目录路径。"
+        case .conflict: message = "\(location)路径 \(requested) 含有非目录项目。"
+        default: return files(error)
+        }
+        let component = failure.path.flatMap { localSide || $0 == path ? nil : " 无法读取的路径段为 " + FileDisplay.path($0) + "。" } ?? ""
+        return AppIssue(code: "files." + failure.kind.rawValue, message: message + component)
+    }
+
     static func transferPreparation(_ error: Error) -> AppIssue {
         let issue = files(error)
         guard let failure = error as? FileServiceError else { return issue }

@@ -273,9 +273,14 @@ enum FilesDeletePreflight {
     func deactivate() { pendingTargets = [:]; if !operationIsMutation { cancel() } else { discardDelete() } }
     func navigate(_ target: RemotePath, historyIndex: Int? = nil) {
         guard !loading else { return }
-        begin { [self] token in try await load(target, token: token, historyIndex: historyIndex) }
+        begin(issueForError: { .directoryRead($0, path: target, localSide: true) }) { [self] token in
+            try await load(target, token: token, historyIndex: historyIndex)
+        }
     }
-    func go(_ text: String) { do { navigate(try RemotePath(text)) } catch { issue = .files(error) } }
+    func go(_ text: String) {
+        do { navigate(try FilesNavigationPath.resolve(text, current: path ?? .root, login: history.paths.first)) }
+        catch { issue = .invalidDirectoryPath }
+    }
     func back() { if let target = history.backward { navigate(target.path, historyIndex: target.index) } }
     func forward() { if let target = history.forward { navigate(target.path, historyIndex: target.index) } }
     func up() { if canGoUp, let path { navigate(path.parent) } }
@@ -301,7 +306,8 @@ enum FilesDeletePreflight {
             throw error
         }
     }
-    private func begin(mutation: Bool = false, _ body: @escaping @MainActor (CancellationToken) async throws -> Void) {
+    private func begin(mutation: Bool = false, issueForError: @escaping (Error) -> AppIssue = AppIssue.files,
+                       _ body: @escaping @MainActor (CancellationToken) async throws -> Void) {
         guard !loading else { return }
         let id = UUID(), token = CancellationToken(); revision = id; pendingTargets = [:]; cancellation = token; loading = true; issue = nil
         operationIsMutation = mutation
@@ -313,7 +319,7 @@ enum FilesDeletePreflight {
                 }
             }
             do { try await body(token) }
-            catch { if self?.revision == id, !token.isCancelled { self?.issue = .files(error) } }
+            catch { if self?.revision == id, !token.isCancelled { self?.issue = issueForError(error) } }
         }
     }
     func mkdir(_ name: FileName) {

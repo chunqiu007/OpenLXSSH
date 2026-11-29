@@ -477,7 +477,7 @@ import OpenLXSSHTransport
             _ = self?.openSettingsWindow(category: category)
         }
 
-        let window = NSWindow(
+        let window = WorkspaceWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1120, height: 720),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,

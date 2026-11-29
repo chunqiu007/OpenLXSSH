@@ -172,6 +172,31 @@ enum FilesRetryAuthorizationError: Error {
         }
     }
 }
+enum FilesNavigationPath {
+    static func resolve(_ text: String, current: RemotePath, login: RemotePath?) throws -> RemotePath {
+        let bytes = Data(text.utf8)
+        guard bytes.count <= 32_768, !bytes.contains(0) else {
+            throw FileServiceError(.invalidPath, operation: "navigation-path")
+        }
+        var components = bytes.split(separator: 47)[...]
+        var result: Data
+        if bytes.first == 47 {
+            result = Data([47])
+        } else if components.first == Data([126]) {
+            guard let login else { throw FileServiceError(.invalidPath, operation: "navigation-home") }
+            result = login.bytes
+            components = components.dropFirst()
+        } else {
+            result = current.bytes
+        }
+        for component in components where component != Data([46]) {
+            if result.count > 1 { result.append(47) }
+            result.append(component)
+        }
+        return try RemotePath(bytes: result)
+    }
+}
+
 struct FilesNavigationHistory: Equatable {
     private(set) var paths: [RemotePath] = []
     private(set) var index = -1
@@ -188,18 +213,27 @@ struct FilesSort: Equatable {
     var column: Column = .name
     var ascending = true
     func apply(_ entries: [DirectoryEntry]) -> [DirectoryEntry] {
-        entries.sorted { left, right in
+        if column == .name {
+            // Escaping display text is linear in the name length. Prepare it once per row.
+            return entries.map { (entry: $0, name: FileDisplay.name($0.name)) }
+                .sorted { precedes($0.entry, $1.entry, order: $0.name.localizedStandardCompare($1.name)) }
+                .map(\.entry)
+        }
+        return entries.sorted { left, right in
             let order: ComparisonResult
             switch column {
-            case .name: order = FileDisplay.name(left.name).localizedStandardCompare(FileDisplay.name(right.name))
+            case .name: order = .orderedSame
             case .modified: order = compare(left.attributes.modifiedSeconds, right.attributes.modifiedSeconds)
             case .size: order = compare(left.attributes.size, right.attributes.size)
             case .kind: order = left.attributes.kind.rawValue.compare(right.attributes.kind.rawValue)
             case .permissions: order = compare(left.attributes.permissions, right.attributes.permissions)
             }
-            if order == .orderedSame { return left.name.bytes.lexicographicallyPrecedes(right.name.bytes) }
-            return ascending ? order == .orderedAscending : order == .orderedDescending
+            return precedes(left, right, order: order)
         }
+    }
+    private func precedes(_ left: DirectoryEntry, _ right: DirectoryEntry, order: ComparisonResult) -> Bool {
+        if order == .orderedSame { return left.name.bytes.lexicographicallyPrecedes(right.name.bytes) }
+        return ascending ? order == .orderedAscending : order == .orderedDescending
     }
     private func compare<T: Comparable>(_ left: T?, _ right: T?) -> ComparisonResult {
         if left == right { return .orderedSame }
