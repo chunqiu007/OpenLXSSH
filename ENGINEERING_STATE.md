@@ -1,6 +1,12 @@
 # OpenLXSSH — 工程状态
 
-更新：2026-11-23（Asia/Shanghai）。本文件记录 `main` 分支当前工程基线、验证结果与已知限制；**2.0.4 及以前的历史阶段工程日志与报告已完整归档于 Git 标签 `v2.0.4`（`ac8b967`）及提交 `084b043`**。
+更新：2026-11-29（Asia/Shanghai）。本文件记录 `main` 分支当前工程基线、验证结果与已知限制；**2.0.4 及以前的历史阶段工程日志与报告已完整归档于 Git 标签 `v2.0.4`（`ac8b967`）及提交 `084b043`**。
+
+## 2026-11-29　2.5.2 发布验证
+
+- 本版包含提交 `12d13d0`，改进 SFTP 路径输入与浏览、标题栏拖动和输入焦点，移除鼠标中键关闭标签。
+- 复核 11 月 29 日最后一份应用测试结果，共 464 项通过、无失败或跳过。本轮打包沿用该次结果。
+- 已构建 arm64 Release 并挂载核验 DMG。核验包括版本、签名、调试符号剥离和文件一致性。
 
 ## 2026-11-23　2.5.1 发布验证
 
@@ -29,7 +35,7 @@
 ## 当前目标与交付基线
 
 - **产品定位**：Apple Silicon（arm64）/ macOS 26+ 原生轻量 SSH + SFTP 桌面客户端（Swift 6、SwiftUI + AppKit、静态 `libssh2 + OpenSSL`、SwiftTerm、GRDB/SQLite、现代本机 Keychain v2）。
-- **最新已发布包**：Release **2.5.1（build 9）**，标签 `v2.5.1`，`OpenLXSSH-2.5.1-arm64.dmg`（6,369,443 B，SHA-256 `dac0f2d904bb4a7e501f2e8ae07aa96d8a67a01875426f9792c63fd81e0a2845`），Developer ID 离线签名、未经 Apple 公证。
+- **最新已发布包**为 **2.5.2（build 10）**，标签 `v2.5.2`，`OpenLXSSH-2.5.2-arm64.dmg`（6,377,081 B，SHA-256 `47af421389125c2d8304894ae953f68692aea5a34e494ba1f56a4be25e47d838`）。使用 Developer ID 离线签名，未经 Apple 公证。
 - **活文档索引**：[需求说明](docs/requirements.md) · [架构说明](docs/architecture.md) · [用户指南](docs/user-guide.md) · [ADR-20261122](docs/adr/20261122-streamline-and-modern-keychain.md)。
 
 ## `main` 分支里程碑（M1–M6，位于 `v2.0.4` 之上）
@@ -63,4 +69,4 @@
 
 ## 下一步
 
-- 在可用的隔离服务器和第二台 Mac 上复核 2.5 安装、升级、SSH 认证与 SFTP 传输。
+- 在可用的隔离服务器和第二台 Mac 上复核 2.5.2 安装、升级、SSH 认证与 SFTP 传输。
