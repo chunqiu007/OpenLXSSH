@@ -3,6 +3,7 @@ import SwiftUI
 import OpenLXSSHCore
 
 private struct ConnectionChooserPresentation: Identifiable { let id = UUID() }
+private let sessionTabSpacing: CGFloat = 4
 
 /// One bounded local lease. Only the source's captured mouse press holds its data;
 /// there is no system pasteboard or asynchronous drag protocol.
@@ -12,17 +13,28 @@ private struct ConnectionChooserPresentation: Identifiable { let id = UUID() }
     private var active: Lease?
     private var teardownPublication: UUID?
     var activeLeaseID: UUID? { active?.id }
+    var activeTabID: UUID? { active?.tabID }
     private let targets = NSHashTable<WorkspaceTabDropView>.weakObjects()
     var registeredTargets: [WorkspaceTabDropView] { targets.allObjects.filter { $0.owner === self } }
     fileprivate func register(_ target: WorkspaceTabDropView) { targets.add(target) }
     fileprivate func unregister(_ target: WorkspaceTabDropView) { targets.remove(target) }
     func target(at point: NSPoint, in window: NSWindow) -> WorkspaceTabDropView? {
         guard let active, window.attachedSheet == nil, NSApp.modalWindow == nil else { return nil }
-        let matches = registeredTargets.filter {
-            $0.window === window && !$0.isHiddenOrHasHiddenAncestor && $0.move != nil
-                && $0.order?() == active.order && $0.bounds.intersection($0.visibleRect).contains($0.convert(point, from: nil))
+        let row = registeredTargets.compactMap { view -> (view: WorkspaceTabDropView, frame: NSRect)? in
+            guard view.window === window, !view.isHiddenOrHasHiddenAncestor,
+                  view.move != nil, view.order?() == active.order else { return nil }
+            let visible = view.bounds.intersection(view.visibleRect)
+            guard !visible.isEmpty else { return nil }
+            let frame = view.convert(visible, to: nil)
+            guard point.y >= frame.minY, point.y < frame.maxY else { return nil }
+            return (view, frame)
         }
-        return matches.count == 1 ? matches[0] : nil
+        let matches = row.filter { $0.frame.contains(point) }
+        if !matches.isEmpty { return matches.count == 1 ? matches[0].view : nil }
+        guard let left = row.filter({ $0.frame.maxX <= point.x }).max(by: { $0.frame.maxX < $1.frame.maxX }),
+              let right = row.filter({ $0.frame.minX > point.x }).min(by: { $0.frame.minX < $1.frame.minX }),
+              right.frame.minX - left.frame.maxX <= sessionTabSpacing + 0.5 else { return nil }
+        return right.view
     }
     func begin(tabID: UUID, order: [UUID]) -> Data? {
         invalidate()
@@ -82,6 +94,7 @@ private struct ConnectionChooserPresentation: Identifiable { let id = UUID() }
     weak var owner: WorkspaceTabDragOwner? { didSet { if oldValue !== owner { cancelTracking(duringTeardown: true) } } }
     var order: (() -> [UUID])?
     var select: (() -> Void)?
+    private weak var workspaceWindow: WorkspaceWindow?
     private var pressedAt: NSPoint?
     private weak var pressWindow: NSWindow?
     private weak var pressOwner: WorkspaceTabDragOwner?
@@ -96,6 +109,8 @@ private struct ConnectionChooserPresentation: Identifiable { let id = UUID() }
     private var pendingFocusRestore: (identity: UUID, action: @MainActor () -> Void)?
     private weak var highlightedTarget: WorkspaceTabDropView?
     private var windowResignObserver: NSObjectProtocol?
+    private var dragPoint: NSPoint?
+    private var edgeScrollTimer: Timer?
     override var acceptsFirstResponder: Bool { dragLeaseID != nil }
     private func ownsPrimary(_ event: NSEvent) -> Bool {
         guard [.leftMouseDown, .leftMouseDragged, .leftMouseUp].contains(event.type),
@@ -108,11 +123,18 @@ private struct ConnectionChooserPresentation: Identifiable { let id = UUID() }
               let pressOwner, owner === pressOwner, tabID == pressTabID, order?() == pressOrder else { return false }
         return dragLeaseID == nil || pressOwner.activeLeaseID == dragLeaseID
     }
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        guard owner != nil, tabID != nil, let event = NSApp.currentEvent, ownsPrimary(event),
-              event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
-              bounds.intersection(visibleRect).contains(convert(point, from: superview)) else { return nil }
-        return self
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func containsTitle(at point: NSPoint, in window: NSWindow) -> Bool {
+        self.window === window && !isHiddenOrHasHiddenAncestor && owner != nil && tabID != nil
+            && bounds.intersection(visibleRect).contains(convert(point, from: nil))
+    }
+
+    func canStartPress(with event: NSEvent) -> Bool {
+        guard let window else { return false }
+        return event.type == .leftMouseDown && ownsPrimary(event)
+            && event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
+            && containsTitle(at: event.locationInWindow, in: window)
     }
     override func mouseDown(with event: NSEvent) {
         // Settle the prior input before a new drag can mistake this source for it.
@@ -120,8 +142,7 @@ private struct ConnectionChooserPresentation: Identifiable { let id = UUID() }
         pendingRestore?()
         cancelTracking()
         pressIdentity = UUID()
-        guard ownsPrimary(event), event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
-              bounds.intersection(visibleRect).contains(convert(event.locationInWindow, from: nil)),
+        guard canStartPress(with: event),
               let window, let owner, let tabID, let order = order?(), order.contains(tabID) else {
             return
         }
@@ -150,8 +171,10 @@ private struct ConnectionChooserPresentation: Identifiable { let id = UUID() }
             }
         }
         guard let leaseID = dragLeaseID else { return }
-        let target = owner.target(at: event.locationInWindow, in: window)
-        setHighlight(target.flatMap { owner.canAccept(payload, leaseID: leaseID, order: pressOrder, before: $0.before) ? $0 : nil })
+        let point = event.locationInWindow
+        dragPoint = point
+        updateHighlight(at: point, in: window, owner: owner, leaseID: leaseID)
+        updateEdgeScrolling(at: point)
     }
     override func mouseUp(with event: NSEvent) {
         guard pressedAt != nil else { return }
@@ -161,11 +184,11 @@ private struct ConnectionChooserPresentation: Identifiable { let id = UUID() }
             clearTracking(duringTeardown: false); action?(); return
         }
         guard pressIsCurrent(event), let owner = pressOwner, let window = pressWindow, let leaseID = dragLeaseID,
-              let payload, let target = owner.target(at: event.locationInWindow, in: window), let move = target.move,
-              owner.canAccept(payload, leaseID: leaseID, order: pressOrder, before: target.before) else {
+              let payload, let destination = dropDestination(at: event.locationInWindow, in: window, owner: owner, leaseID: leaseID),
+              let move = destination.view.move else {
             cancelTracking(); return
         }
-        let before = target.before, originalOrder = pressOrder, originalTab = pressTabID, responder = previousResponder, identity = pressIdentity
+        let before = destination.before, originalOrder = pressOrder, originalTab = pressTabID, responder = previousResponder, identity = pressIdentity
         clearTracking(duringTeardown: false)
         defer { if pressIdentity == identity { restoreFocus(in: window, previous: responder) } }
         let consumed = owner.consume(payload, leaseID: leaseID, order: originalOrder, before: before)
@@ -206,12 +229,73 @@ private struct ConnectionChooserPresentation: Identifiable { let id = UUID() }
             } else { restoreFocus(in: window, previous: responder) }
         }
     }
-    private func setHighlight(_ target: WorkspaceTabDropView?) {
-        if highlightedTarget === target { return }
-        highlightedTarget?.setHighlighted(false); highlightedTarget = target; target?.setHighlighted(true)
+    private func dropDestination(at point: NSPoint, in window: NSWindow, owner: WorkspaceTabDragOwner,
+                                 leaseID: UUID) -> (view: WorkspaceTabDropView, before: UUID?, edge: WorkspaceTabDropView.Edge)? {
+        guard let view = owner.target(at: point, in: window) else { return nil }
+        var before = view.before
+        var edge = WorkspaceTabDropView.Edge.leading
+        if let tab = before, let index = pressOrder.firstIndex(of: tab),
+           view.convert(point, from: nil).x > view.bounds.midX {
+            before = pressOrder.dropFirst(index + 1).first
+            edge = .trailing
+        }
+        guard view.before != pressTabID,
+              owner.canAccept(payload, leaseID: leaseID, order: pressOrder, before: before) else { return nil }
+        return (view, before, edge)
     }
+
+    private func updateHighlight(at point: NSPoint, in window: NSWindow, owner: WorkspaceTabDragOwner, leaseID: UUID) {
+        let destination = dropDestination(at: point, in: window, owner: owner, leaseID: leaseID)
+        if highlightedTarget !== destination?.view { highlightedTarget?.highlight(nil) }
+        highlightedTarget = destination?.view
+        highlightedTarget?.highlight(destination?.edge)
+    }
+
+    private func edgeScroll(at point: NSPoint) -> (scroll: NSScrollView, origin: NSPoint)? {
+        guard let scroll = enclosingScrollView else { return nil }
+        let clip = scroll.contentView
+        let frame = clip.convert(clip.bounds, to: nil)
+        guard frame.contains(point) else { return nil }
+        let zone = min(26, frame.width / 4)
+        let delta: CGFloat
+        if point.x < frame.minX + zone { delta = -12 }
+        else if point.x > frame.maxX - zone { delta = 12 }
+        else { return nil }
+        let origin = clip.constrainBoundsRect(clip.bounds.offsetBy(dx: delta, dy: 0)).origin
+        return origin.x != clip.bounds.minX ? (scroll, origin) : nil
+    }
+
+    private func updateEdgeScrolling(at point: NSPoint) {
+        guard edgeScroll(at: point) != nil else { stopEdgeScrolling(); return }
+        guard edgeScrollTimer == nil else { return }
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            MainActor.assumeIsolated { self.scrollAtDragEdge() }
+        }
+        edgeScrollTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func scrollAtDragEdge() {
+        guard let point = dragPoint, let window = pressWindow, self.window === window,
+              window.attachedSheet == nil, NSApp.modalWindow == nil,
+              let owner = pressOwner, let leaseID = dragLeaseID, owner.activeLeaseID == leaseID,
+              order?() == pressOrder, let step = edgeScroll(at: point) else { stopEdgeScrolling(); return }
+        let clip = step.scroll.contentView
+        clip.scroll(to: step.origin)
+        step.scroll.reflectScrolledClipView(clip)
+        updateHighlight(at: point, in: window, owner: owner, leaseID: leaseID)
+    }
+
+    private func stopEdgeScrolling() {
+        edgeScrollTimer?.invalidate()
+        edgeScrollTimer = nil
+    }
+
     private func clearTracking(duringTeardown: Bool) {
-        highlightedTarget?.setHighlighted(false, redraw: !duringTeardown); highlightedTarget = nil
+        stopEdgeScrolling()
+        dragPoint = nil
+        highlightedTarget?.highlight(nil, redraw: !duringTeardown); highlightedTarget = nil
         if let windowResignObserver { NotificationCenter.default.removeObserver(windowResignObserver) }
         windowResignObserver = nil
         pressedAt = nil; pressWindow = nil; pressOwner = nil; pressTabID = nil; pressOrder = []; pressSelect = nil
@@ -222,7 +306,13 @@ private struct ConnectionChooserPresentation: Identifiable { let id = UUID() }
         if let view = previous as? NSView, view !== self, view.window === window, !view.isHiddenOrHasHiddenAncestor { _ = window.makeFirstResponder(view) }
         else { _ = window.makeFirstResponder(nil) }
     }
-    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); if window !== pressWindow { cancelTracking(duringTeardown: true) } }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window !== pressWindow { cancelTracking(duringTeardown: true) }
+        workspaceWindow?.unregisterTabDragSource(self)
+        workspaceWindow = window as? WorkspaceWindow
+        workspaceWindow?.registerTabDragSource(self)
+    }
     func dispose() { cancelTracking(duringTeardown: true); owner = nil; order = nil; select = nil }
 }
 
@@ -239,26 +329,29 @@ private struct ConnectionChooserPresentation: Identifiable { let id = UUID() }
 
 /// Passive geometry only: never intercept a click or register an OS drag type.
 @MainActor final class WorkspaceTabDropView: NSView {
+    enum Edge { case leading, trailing }
     weak var owner: WorkspaceTabDragOwner? {
         didSet { if oldValue !== owner { oldValue?.unregister(self); owner?.register(self) } }
     }
     var before: UUID?
     var order: (() -> [UUID])?
     var move: ((UUID, UUID?) -> Void)?
-    private(set) var isHighlighted = false
+    private(set) var highlightedEdge: Edge?
+    var isHighlighted: Bool { highlightedEdge != nil }
     override var acceptsFirstResponder: Bool { false }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
-    fileprivate func setHighlighted(_ value: Bool, redraw: Bool = true) {
-        guard isHighlighted != value else { return }
-        isHighlighted = value
+    fileprivate func highlight(_ edge: Edge?, redraw: Bool = true) {
+        guard highlightedEdge != edge else { return }
+        highlightedEdge = edge
         if redraw { needsDisplay = true }
     }
     override func draw(_ dirtyRect: NSRect) {
-        guard isHighlighted else { return }
+        guard let highlightedEdge else { return }
         NSColor.controlAccentColor.setFill()
-        NSBezierPath(rect: NSRect(x: bounds.minX, y: bounds.minY + 4, width: 2, height: max(0, bounds.height - 8))).fill()
+        let x = highlightedEdge == .leading ? bounds.minX : bounds.maxX - 3
+        NSBezierPath(rect: NSRect(x: x, y: bounds.minY + 4, width: 3, height: max(0, bounds.height - 8))).fill()
     }
-    fileprivate func dispose() { owner = nil; order = nil; move = nil; setHighlighted(false, redraw: false) }
+    fileprivate func dispose() { owner = nil; order = nil; move = nil; highlight(nil, redraw: false) }
 }
 
 struct WorkspaceTabBar: View {
@@ -288,6 +381,7 @@ struct WorkspaceTabBar: View {
                 HStack(spacing: 4) {
                     if !sessions.tabs.isEmpty {
                         sessionStrip(maximumWidth: max(0, space.size.width - newConnectionSize - 4))
+                            .workspaceChromeControl()
                     }
                     Button { chooser = ConnectionChooserPresentation() } label: {
                         Image(systemName: "plus")
@@ -338,10 +432,22 @@ struct WorkspaceTabBar: View {
             HStack(spacing: 2) {
                 if needsArrows { overflowButton(forwards: false, proxy: proxy) }
                 ScrollView(.horizontal) {
-                    HStack(spacing: 4) {
+                    HStack(spacing: sessionTabSpacing) {
                         ForEach(sessions.tabs) { tab in
-                            WorkspaceSessionTab(tab: tab, controller: sessions, dragOwner: tabDrag, order: { sessions.tabs.map(\.id) }, active: model.workspacePage == .session(tab.id), terminalTheme: model.workspacePage.sessionID != nil, splitAxis: sessions.split?.contains(tab.id) == true ? sessions.split?.axis : nil, splitActive: sessions.activeSplit?.contains(tab.id) == true, select: { model.showWorkspace(.session(tab.id)); if sessions.isSplitActive { tab.focusTerminal() } }, close: { Task { await sessions.closeTab(tab.id) } })
-                                .workspaceChromeControl()
+                            WorkspaceSessionTab(
+                                tab: tab, controller: sessions, dragOwner: tabDrag,
+                                order: { sessions.tabs.map(\.id) },
+                                active: model.workspacePage == .session(tab.id),
+                                dragging: tabDrag.activeTabID == tab.id,
+                                terminalTheme: model.workspacePage.sessionID != nil,
+                                splitAxis: sessions.split?.contains(tab.id) == true ? sessions.split?.axis : nil,
+                                splitActive: sessions.activeSplit?.contains(tab.id) == true,
+                                select: {
+                                    model.showWorkspace(.session(tab.id))
+                                    if sessions.isSplitActive { tab.focusTerminal() }
+                                },
+                                close: { Task { await sessions.closeTab(tab.id) } }
+                            )
                                 .id(tab.id)
                                 .background(GeometryReader { geometry in Color.clear.preference(key: WorkspaceTabFrames.self, value: [tab.id: geometry.frame(in: .named("workspace.session.strip"))]) })
                                 .overlay(tabDropTarget(before: tab.id))
@@ -365,10 +471,8 @@ struct WorkspaceTabBar: View {
                                     Button("关闭右侧会话…") { requestClose(.sessionsToRight(tab.id)) }.disabled(sessions.tabs.last?.id == tab.id || batchClose.review != nil)
                                 }
                         }
-                        Text(tabDrag.isDragging ? "末尾" : "").font(.caption)
-                            .frame(width: tabDrag.isDragging ? 54 : 18, height: 34)
-                            .background(tabDrag.isDragging ? DesktopStyle.managementActive : .clear, in: RoundedRectangle(cornerRadius: 8))
-                            .contentShape(Rectangle()).accessibilityHidden(true)
+                        Color.clear.frame(width: 18, height: 34)
+                            .accessibilityHidden(true)
                             .overlay(tabDropTarget(before: nil))
                     }
                     .coordinateSpace(name: "workspace.session.strip")
@@ -417,10 +521,11 @@ struct WorkspaceTabBar: View {
             if let id = viewport?.navigationTarget(in: sessions.tabs.map(\.id), frames: tabFrames, forwards: forwards) {
                 proxy.scrollTo(id, anchor: forwards ? .trailing : .leading)
             }
-        }.frame(width: 24, height: 32).workspaceChromeControl()
+        }.frame(width: 24, height: 32)
     }
     private func revealActive(using proxy: ScrollViewProxy, frames: [UUID: CGRect]? = nil) {
-        guard let id = model.workspacePage.sessionID, let viewport, let frame = (frames ?? tabFrames)[id], !viewport.contains(frame) else { return }
+        guard !tabDrag.isDragging, let id = model.workspacePage.sessionID, let viewport,
+              let frame = (frames ?? tabFrames)[id], !viewport.contains(frame) else { return }
         proxy.scrollTo(id, anchor: frame.minX < viewport.visibleRect.minX ? .leading : .trailing)
     }
     private func requestClose(_ scope: SessionBatchCloseReview.Scope) {
@@ -495,6 +600,7 @@ private struct WorkspaceSessionTab: View {
     let dragOwner: WorkspaceTabDragOwner
     let order: () -> [UUID]
     let active: Bool
+    let dragging: Bool
     let terminalTheme: Bool
     let splitAxis: TerminalSplitAxis?
     let splitActive: Bool
@@ -562,20 +668,23 @@ private struct WorkspaceSessionTab: View {
         }.frame(width: 174, height: 34, alignment: .leading)
     }
     var body: some View {
-        HStack(spacing: 6) {
-            Button(action: select) { titleContent }
+        HStack(spacing: 0) {
+            Button(action: select) {
+                titleContent.padding(.leading, 10).padding(.trailing, 6).contentShape(Rectangle())
+            }
                 .buttonStyle(.plain).focused($focusedAction, equals: .select).accessibilityIdentifier("tab.select." + tab.id.uuidString)
                 .accessibilityAddTraits(active ? .isSelected : [])
                 .overlay(WorkspaceTabNativeDragSource(tabID: tab.id, owner: dragOwner, order: order, select: select).accessibilityHidden(true))
             Button(action: close) { Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).frame(width: 24, height: 28) }
                 .buttonStyle(.plain).focused($focusedAction, equals: .close).accessibilityLabel("关闭 " + controller.displayTitle(for: tab)).accessibilityIdentifier("tab.close." + tab.id.uuidString)
-        }.padding(.leading, 10).padding(.trailing, 2).fixedSize()
+        }.padding(.trailing, 2).fixedSize()
         .background(active ? DesktopStyle.activeTab(terminal: terminalTheme) : (hovered ? DesktopStyle.hoverTab(terminal: terminalTheme) : .clear), in: RoundedRectangle(cornerRadius: DesktopStyle.cornerRadius))
         .overlay(
             RoundedRectangle(cornerRadius: DesktopStyle.cornerRadius)
                 .stroke(focusedAction != nil ? DesktopStyle.barForeground : (active ? Color.white.opacity(0.14) : (hovered ? Color.white.opacity(0.08) : .clear)), lineWidth: 1)
                 .allowsHitTesting(false)
         )
+        .opacity(dragging ? 0.55 : 1)
         .onHover { hovered = $0 }
         .help(helpText)
         .accessibilityValue(tab.status + (tab.displayMetadata.isDeleted ? "；保存配置已删除" : ""))

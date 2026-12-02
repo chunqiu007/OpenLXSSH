@@ -3338,18 +3338,18 @@ extension NativeSessionAdapterTests {
                 XCTAssertTrue(source.window === window); XCTAssertTrue(drop.window === window)
                 let titleRect = source.convert(source.bounds, to: nil)
                 let dropRect = drop.convert(drop.bounds, to: nil)
-                XCTAssertEqual(titleRect.width, 174, accuracy: 1); XCTAssertEqual(titleRect.height, 34, accuracy: 1)
+                XCTAssertEqual(titleRect.width, 190, accuracy: 1); XCTAssertEqual(titleRect.height, 34, accuracy: 1)
                 XCTAssertGreaterThan(source.visibleRect.width, 0); XCTAssertGreaterThan(source.visibleRect.height, 0)
                 XCTAssertEqual(dropRect.width, 216, accuracy: 1); XCTAssertEqual(dropRect.height, 34, accuracy: 1)
                 XCTAssertTrue(dropRect.insetBy(dx: -1, dy: -1).contains(titleRect), "The drag source must stay inside its tab")
-                XCTAssertEqual(titleRect.minX, dropRect.minX + 10, accuracy: 1)
+                XCTAssertEqual(titleRect.minX, dropRect.minX, accuracy: 1)
                 XCTAssertTrue(drop.owner?.registeredTargets.contains(where: { $0 === drop }) == true)
             }
             let end = try XCTUnwrap(drops.first { $0.before == nil })
             let last = try XCTUnwrap(drops.first { $0.before == ids.last })
             let endRect = end.convert(end.bounds, to: nil), lastRect = last.convert(last.bounds, to: nil)
             XCTAssertTrue(end.window === window)
-            XCTAssertEqual(endRect.width, dragging ? 54 : 18, accuracy: 1); XCTAssertEqual(endRect.height, 34, accuracy: 1)
+            XCTAssertEqual(endRect.width, 18, accuracy: 1); XCTAssertEqual(endRect.height, 34, accuracy: 1)
             XCTAssertEqual(endRect.minX, lastRect.maxX + 4, accuracy: 1)
             XCTAssertGreaterThan(end.visibleRect.width, 0); XCTAssertGreaterThan(end.visibleRect.height, 0)
             XCTAssertTrue(end.owner?.registeredTargets.contains(where: { $0 === end }) == true)
@@ -3729,6 +3729,138 @@ extension NativeSessionAdapterTests {
 
 
 extension NativeSessionAdapterTests {
+    func testWorkspaceWindowDispatchKeepsTabDragsOutOfWindowChromeAndReordersBothWays() async throws {
+        _ = NSApplication.shared
+        let root = try AppDataLocation.canonical(FileManager.default.temporaryDirectory)
+            .appendingPathComponent("OpenLXSSH-AppTests-TabMouseRouting-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let f = try fixture()
+        let app = AppModel(repository: f.repository, security: f.security, location: .isolated(root),
+                           sessionBuilder: f.builder, nativeCandidateBuilder: f.builder, preferencesDefaults: nil)
+        _ = await app.reload()
+        addTeardownBlock { await app.sessions.closeAll(); await app.files.closeForWindow(); try FileManager.default.removeItem(at: root) }
+        func openTab() async {
+            app.requestSession(hostID: f.host.id, mode: .newSession)
+            await app.sessions.selectedTab?.preparation?.value
+        }
+        for _ in 0..<3 { await openTab() }
+        let tabs = app.sessions.tabs
+        let ids = tabs.map(\.id)
+        guard ids.count == 3 else { return XCTFail("The fixture must open three SSH tabs") }
+        let first = ids[0], second = ids[1], third = ids[2]
+
+        let window = WorkspaceDragTestWindow(contentRect: NSRect(x: -5000, y: -5000, width: 1350, height: 650),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        WorkspaceWindowChrome.configure(window)
+        let hosting = NSHostingView(rootView: MainView(model: app))
+        window.contentView = hosting
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil; window.close() }
+
+        func source(_ id: UUID) -> WorkspaceTabDragSourceView? {
+            descendants(hosting).compactMap { $0 as? WorkspaceTabDragSourceView }.first { $0.tabID == id }
+        }
+        func drop(_ id: UUID) throws -> WorkspaceTabDropView {
+            try XCTUnwrap(descendants(hosting).compactMap { $0 as? WorkspaceTabDropView }.first { $0.before == id })
+        }
+        func point(_ view: NSView, fraction: CGFloat) -> NSPoint {
+            view.convert(NSPoint(x: view.bounds.width * fraction, y: view.bounds.midY), to: nil)
+        }
+        func send(_ type: NSEvent.EventType, at point: NSPoint) throws {
+            window.sendEvent(try workspaceTabMouseEvent(type, window: window, at: point))
+        }
+        try await wait {
+            hosting.layoutSubtreeIfNeeded()
+            return self.descendants(hosting).compactMap { $0 as? WorkspaceChromeDragView }.first?.state?.isIntegrated == true
+                && ids.allSatisfy { (source($0)?.visibleRect.width ?? 0) >= 189 }
+        }
+        let chrome = try XCTUnwrap(descendants(hosting).compactMap { $0 as? WorkspaceChromeDragView }.first)
+        let state = try XCTUnwrap(chrome.state)
+        let originalFrame = window.frame
+
+        let firstSource = try XCTUnwrap(source(first))
+        let secondTarget = try drop(second)
+        let previousFrames = state.interactiveFrames
+        state.interactiveFrames = [] // The tab still owns the press while preference geometry is stale.
+        try send(.leftMouseDown, at: point(firstSource, fraction: 0.02))
+        state.interactiveFrames = previousFrames
+        try send(.leftMouseDragged, at: point(secondTarget, fraction: 0.75))
+        XCTAssertEqual(secondTarget.highlightedEdge, .trailing)
+        try send(.leftMouseUp, at: point(secondTarget, fraction: 0.75))
+        XCTAssertEqual(app.sessions.tabs.map(\.id), [second, first, third])
+
+        try await wait {
+            hosting.layoutSubtreeIfNeeded()
+            return point(secondTarget, fraction: 0.25).x < point(firstSource, fraction: 0.02).x
+        }
+        try send(.leftMouseDown, at: point(firstSource, fraction: 0.3))
+        try send(.leftMouseDragged, at: point(secondTarget, fraction: 0.25))
+        XCTAssertEqual(secondTarget.highlightedEdge, .leading)
+        try send(.leftMouseUp, at: point(secondTarget, fraction: 0.25))
+        XCTAssertEqual(app.sessions.tabs.map(\.id), ids)
+        XCTAssertTrue(app.sessions.tabs.first === tabs.first)
+        XCTAssertEqual(app.workspacePage, .session(third))
+
+        let thirdTarget = try drop(third)
+        try await wait {
+            hosting.layoutSubtreeIfNeeded()
+            return point(firstSource, fraction: 0.5).x < point(secondTarget, fraction: 0.5).x
+        }
+        let rightEdgeOfSecond = point(secondTarget, fraction: 1)
+        let leftEdgeOfThird = point(thirdTarget, fraction: 0)
+        let gap = NSPoint(x: (rightEdgeOfSecond.x + leftEdgeOfThird.x) / 2, y: rightEdgeOfSecond.y)
+        try send(.leftMouseDown, at: point(firstSource, fraction: 0.5))
+        try send(.leftMouseDragged, at: gap)
+        XCTAssertEqual(thirdTarget.highlightedEdge, .leading)
+        try send(.leftMouseUp, at: gap)
+        let reordered = [second, first, third]
+        XCTAssertEqual(app.sessions.tabs.map(\.id), reordered)
+
+        let secondSource = try XCTUnwrap(source(second))
+        try await wait {
+            hosting.layoutSubtreeIfNeeded()
+            return point(secondSource, fraction: 0.5).x < point(firstSource, fraction: 0.5).x
+        }
+        let click = point(secondSource, fraction: 0.5)
+        try send(.leftMouseDown, at: click)
+        try send(.leftMouseUp, at: click)
+        XCTAssertEqual(app.workspacePage, .session(second))
+
+        let blank = chrome.convert(NSPoint(x: chrome.bounds.maxX - 35, y: chrome.bounds.midY), to: nil)
+        try send(.leftMouseDown, at: click)
+        try send(.leftMouseDragged, at: blank)
+        try send(.leftMouseUp, at: blank)
+        XCTAssertEqual(app.sessions.tabs.map(\.id), reordered)
+        XCTAssertEqual(window.frame, originalFrame)
+        XCTAssertTrue(window.dragEvents.isEmpty)
+        try send(.leftMouseDown, at: blank)
+        XCTAssertEqual(window.dragEvents.count, 1, "A separate press that starts on blank chrome can still move the window")
+
+        // Move a tab to a position that was outside the viewport on mouseDown.
+        window.setFrame(NSRect(origin: window.frame.origin, size: NSSize(width: 960, height: 650)), display: true)
+        for _ in 0..<3 { await openTab() }
+        let last = try XCTUnwrap(app.sessions.tabs.last?.id)
+        app.showWorkspace(.session(last))
+        try await wait {
+            hosting.layoutSubtreeIfNeeded()
+            guard let view = source(last), let clip = view.enclosingScrollView?.contentView else { return false }
+            return view.visibleRect.width >= 189 && clip.bounds.minX > 200
+        }
+        let lastSource = try XCTUnwrap(source(last))
+        let clip = try XCTUnwrap(lastSource.enclosingScrollView?.contentView)
+        let edge = clip.convert(NSPoint(x: clip.bounds.minX + 8, y: clip.bounds.midY), to: nil)
+        try send(.leftMouseDown, at: point(lastSource, fraction: 0.5))
+        try send(.leftMouseDragged, at: edge)
+        try await wait { clip.bounds.minX < 1 }
+        let visibleFirst = try drop(second)
+        let insertion = point(visibleFirst, fraction: 0.25)
+        try send(.leftMouseDragged, at: insertion)
+        try send(.leftMouseUp, at: insertion)
+        XCTAssertEqual(app.sessions.tabs.first?.id, last)
+        XCTAssertEqual(window.dragEvents.count, 1)
+    }
+
     func testUnifiedWindowChromeWindowRootKeepsControlsInRealContentHierarchy() async throws {
         _ = NSApplication.shared
         let directory = try AppDataLocation.canonical(FileManager.default.temporaryDirectory)

@@ -22,15 +22,47 @@ import OpenLXSSHCore
 
 @MainActor class WorkspaceWindow: NSWindow {
     weak var chromeDragRegion: WorkspaceChromeDragView?
+    private let tabDragSources = NSHashTable<WorkspaceTabDragSourceView>.weakObjects()
+    private var pressedTab: WorkspaceTabDragSourceView?
+
+    func registerTabDragSource(_ source: WorkspaceTabDragSourceView) { tabDragSources.add(source) }
+    func unregisterTabDragSource(_ source: WorkspaceTabDragSourceView) { tabDragSources.remove(source) }
 
     override func sendEvent(_ event: NSEvent) {
-        if event.type == .leftMouseDown,
-           isMovable, !styleMask.contains(.fullScreen),
-           attachedSheet == nil, NSApp.modalWindow == nil,
-           chromeDragRegion?.containsDragPoint(event.locationInWindow) == true {
-            if !isKeyWindow { makeKeyAndOrderFront(nil) }
-            performDrag(with: event)
-            return
+        switch event.type {
+        case .leftMouseDown:
+            pressedTab?.cancelTracking()
+            pressedTab = nil
+            if event.window === self, attachedSheet == nil, NSApp.modalWindow == nil {
+                let sources = tabDragSources.allObjects.filter { $0.containsTitle(at: event.locationInWindow, in: self) }
+                if let source = sources.first {
+                    if sources.count == 1, source.canStartPress(with: event) {
+                        if !isKeyWindow { makeKeyAndOrderFront(nil) }
+                        // Route the entire press before AppKit can hand it to the titlebar.
+                        pressedTab = source
+                        source.mouseDown(with: event)
+                        return
+                    }
+                } else if isMovable, !styleMask.contains(.fullScreen),
+                          chromeDragRegion?.containsDragPoint(event.locationInWindow) == true {
+                    if !isKeyWindow { makeKeyAndOrderFront(nil) }
+                    performDrag(with: event)
+                    return
+                }
+            }
+        case .leftMouseDragged:
+            if let pressedTab {
+                pressedTab.mouseDragged(with: event)
+                return
+            }
+        case .leftMouseUp:
+            if let pressedTab {
+                self.pressedTab = nil
+                pressedTab.mouseUp(with: event)
+                return
+            }
+        default:
+            break
         }
         super.sendEvent(event)
     }
