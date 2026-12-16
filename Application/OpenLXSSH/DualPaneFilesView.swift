@@ -252,7 +252,7 @@ struct DualPaneFilesView: View {
             loading: loading,
             contentState: content,
             layoutDefaults: app.desktopPreferencesDefaults,
-            drag: { rows in makeDrag(rows, localSide: localSide) },
+            drag: { entry in makeDrag(entry, localSide: localSide) },
             drop: { acceptDrop($0, localSide: localSide) },
             canDrop: { canDrop($0, localSide: localSide) },
             activate: { activate($0, localSide: localSide) },
@@ -342,11 +342,13 @@ struct DualPaneFilesView: View {
         } catch { files.issue = .files(error) }
     }
 
-    private func makeDrag(_ rows: [DirectoryEntry], localSide: Bool) -> [NSPasteboardWriting] {
-        guard !rows.isEmpty else { return [] }
-        if localSide, let parent = local.path { return FilesPaneDrag.local(rows: rows, parent: parent) }
-        guard let context = try? files.transferContext(upload: false) else { return [] }
-        return [FilesPaneDrag.remote(rows: rows, context: context)]
+    private func makeDrag(_ entry: DirectoryEntry, localSide: Bool) -> NSPasteboardWriting? {
+        if localSide {
+            guard let parent = local.path, let path = try? parent.appending(entry.name) else { return nil }
+            return FilesLocalPaths.url(path) as NSURL
+        }
+        guard let context = try? files.transferContext(upload: false) else { return nil }
+        return FilesPaneDrag.remote(entry: entry, context: context)
     }
 
     private func canDrop(_ pasteboard: NSPasteboard, localSide: Bool) -> Bool {

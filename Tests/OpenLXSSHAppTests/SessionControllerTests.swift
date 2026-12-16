@@ -1200,9 +1200,10 @@ extension SessionControllerTests {
         let model = AppModel(repository: repo, location: .isolated(directory), sessionBuilder: builder, preferencesDefaults: defaults)
         _ = await model.reload()
 
-        let window = NSWindow(contentRect: NSRect(x: -5000, y: -5000, width: 1120, height: 720),
+        let window = WorkspaceWindow(contentRect: NSRect(x: -5000, y: -5000, width: 1120, height: 720),
                               styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
+        WorkspaceWindowChrome.configure(window)
         window.contentView = NSHostingView(rootView: MainView(model: model))
         window.orderFront(nil)
         defer { window.orderOut(nil); window.contentView = nil }
@@ -1243,17 +1244,41 @@ extension SessionControllerTests {
         XCTAssertTrue(firstTerminal.text.contains("LIVE-SPLIT-A"))
         XCTAssertTrue(secondTerminal.text.contains("LIVE-SPLIT-B"))
 
+        let beforeFrame = window.frame
+        func dragTopLeadingPane(to terminal: NSView) throws {
+            let source = NSPoint(x: 80, y: window.contentLayoutRect.maxY - 15)
+            let target = terminal.convert(NSPoint(x: terminal.bounds.midX, y: terminal.bounds.midY), to: nil)
+            let events: [(NSEvent.EventType, NSPoint)] = [(.leftMouseDown, source), (.leftMouseDragged, target), (.leftMouseUp, target)]
+            for (type, point) in events {
+                window.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                    eventNumber: 1, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)))
+            }
+        }
+        try dragTopLeadingPane(to: firstTerminal)
+        XCTAssertEqual(model.sessions.activeSplit?.primaryTabID, first.id, "Dropping within the same pane does nothing")
+        try dragTopLeadingPane(to: secondTerminal)
+        try await settleUntil("horizontal drag swap") {
+            model.sessions.activeSplit?.primaryTabID == second.id && secondTerminal.window === window
+                && secondTerminal.convert(secondTerminal.bounds, to: nil).midX < window.frame.width / 2
+        }
+        XCTAssertEqual(window.frame, beforeFrame)
+        XCTAssertEqual(model.sessions.selectedTabID, second.id)
+
         // Toggle to vertical split (VSplitView)
         model.sessions.toggleSplitAxis()
         try await settleUntil("vertical split") {
             firstTerminal.window === window && secondTerminal.window === window
                 && !firstTerminal.isHiddenOrHasHiddenAncestor && !secondTerminal.isHiddenOrHasHiddenAncestor
-                && firstTerminal.frame.width >= 400 && secondTerminal.frame.width >= 400
+                && firstTerminal.frame.width > window.frame.width * 0.8 && secondTerminal.frame.width > window.frame.width * 0.8
+                && firstTerminal.convert(firstTerminal.bounds, to: nil).midY < secondTerminal.convert(secondTerminal.bounds, to: nil).midY
                 && firstTerminal.frame.height >= 100 && secondTerminal.frame.height >= 100
         }
 
-        // Swap panes & focus other pane
-        model.sessions.swapSplitPanes()
+        // Top pane is now the second session. Drag it onto its peer.
+        try dragTopLeadingPane(to: firstTerminal)
+        XCTAssertEqual(model.sessions.activeSplit?.primaryTabID, first.id)
+        XCTAssertEqual(window.frame, beforeFrame)
         model.sessions.focusOtherSplitPane()
         XCTAssertEqual(model.sessions.selectedTabID, first.id)
         XCTAssertEqual(model.workspacePage, .session(first.id))

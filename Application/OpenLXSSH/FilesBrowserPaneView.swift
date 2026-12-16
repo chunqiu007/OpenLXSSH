@@ -104,7 +104,7 @@ struct FilesBrowserTableView: View {
     let loading: Bool
     let contentState: FilesBrowserContentState
     let layoutDefaults: UserDefaults?
-    let drag: ([DirectoryEntry]) -> [NSPasteboardWriting]
+    let drag: (DirectoryEntry) -> NSPasteboardWriting?
     let drop: (NSPasteboard) -> Bool
     let canDrop: (NSPasteboard) -> Bool
     let activate: (DirectoryEntry) -> Void
@@ -291,7 +291,7 @@ struct DualFilesEntryTable: NSViewRepresentable {
     @Binding var selected: Set<FileName>
     @Binding var sort: FilesSort
     let identifier: String
-    let drag: ([DirectoryEntry]) -> [NSPasteboardWriting]
+    let drag: (DirectoryEntry) -> NSPasteboardWriting?
     let drop: (NSPasteboard) -> Bool
     let canDrop: (NSPasteboard) -> Bool
     let activate: (DirectoryEntry) -> Void
@@ -311,7 +311,9 @@ struct DualFilesEntryTable: NSViewRepresentable {
         table.contextMenu = { [weak coordinator = context.coordinator] table, event in coordinator?.makeMenu(table, event: event) }
         table.openSelection = { [weak coordinator = context.coordinator] table in coordinator?.open(table) }
         table.onFocus = { [weak coordinator = context.coordinator] in coordinator?.parent.onFocus() }
-        table.registerForDraggedTypes([.fileURL, FilesPaneDrag.remoteType]); table.setDraggingSourceOperationMask(.copy, forLocal: true); table.setDraggingSourceOperationMask(.copy, forLocal: false)
+        table.registerForDraggedTypes([.fileURL, FilesPaneDrag.remoteType])
+        table.setDraggingSourceOperationMask(.copy, forLocal: true)
+        table.setDraggingSourceOperationMask(layoutSide == .local ? .copy : [], forLocal: false)
         scroll.documentView = table
         return scroll
     }
@@ -397,10 +399,9 @@ struct DualFilesEntryTable: NSViewRepresentable {
             return menu
         }
         @objc private func runMenu(_ item: NSMenuItem) { if actions.indices.contains(item.tag), actions[item.tag].enabled { actions[item.tag].perform() } }
-        func tableView(_ tableView: NSTableView, writeRowsWith rowIndexes: IndexSet, to pasteboard: NSPasteboard) -> Bool {
-            let items = parent.drag(rowIndexes.filter(rows.indices.contains).map { rows[$0] })
-            guard !items.isEmpty else { return false }
-            pasteboard.clearContents(); return pasteboard.writeObjects(items)
+        func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
+            guard rows.indices.contains(row) else { return nil }
+            return parent.drag(rows[row])
         }
         func tableView(_ tableView: NSTableView, validateDrop info: any NSDraggingInfo, proposedRow row: Int, proposedDropOperation operation: NSTableView.DropOperation) -> NSDragOperation {
             guard parent.canDrop(info.draggingPasteboard) else { return [] }; tableView.setDropRow(-1, dropOperation: .on); return .copy

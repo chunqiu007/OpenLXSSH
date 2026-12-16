@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Darwin
 import Foundation
 import OpenLXSSHFiles
@@ -254,36 +255,43 @@ enum FilesMetadataDisplay {
 }
 
 enum FilesPaneDrag {
-    static let remoteType = NSPasteboard.PasteboardType("org.openlxssh.remote-file-selection")
-    private struct Payload: Codable {
-        let lifetime: UUID
-        let generation: UInt64
-        let revision: UUID
-        let service: UUID
-        let host: UUID
-        let path: Data
-        let names: [Data]
+    static let remoteType = NSPasteboard.PasteboardType("org.openlxssh.remote-file-row.v2")
+
+    // AppKit asks for one writer per row. Bind every raw name to the same
+    // controller, connection and directory snapshot without repeating a long
+    // remote path or publishing host IDs on the drag pasteboard.
+    private static func snapshot(_ context: FilesTransferContext) -> SHA256 {
+        var hash = SHA256()
+        let identity = "\(context.lifetime):\(context.generation):\(context.revision):\(context.serviceID):\(context.hostID):"
+        hash.update(data: Data(identity.utf8))
+        hash.update(data: context.path.bytes)
+        hash.update(data: Data([0]))
+        return hash
     }
-    static func local(rows: [DirectoryEntry], parent: RemotePath) -> [NSPasteboardWriting] {
-        rows.compactMap { entry in (try? parent.appending(entry.name)).map { FilesLocalPaths.url($0) as NSURL } }
+
+    private static func rowData(_ name: FileName, snapshot: SHA256) -> Data {
+        var hash = snapshot
+        hash.update(data: name.bytes)
+        return Data(hash.finalize()) + name.bytes
     }
-    static func remote(rows: [DirectoryEntry], context: FilesTransferContext) -> NSPasteboardWriting {
+
+    static func remote(entry: DirectoryEntry, context: FilesTransferContext) -> NSPasteboardWriting {
         let item = NSPasteboardItem()
-        let payload = Payload(lifetime: context.lifetime, generation: context.generation, revision: context.revision,
-            service: context.serviceID, host: context.hostID, path: context.path.bytes, names: rows.map { $0.name.bytes })
-        if let data = try? JSONEncoder().encode(payload) { item.setData(data, forType: remoteType) }
+        item.setData(rowData(entry.name, snapshot: snapshot(context)), forType: remoteType)
         return item
     }
+
     @MainActor static func remoteNames(_ pasteboard: NSPasteboard, controller: FilesController) -> Set<FileName>? {
-        guard let data = pasteboard.data(forType: remoteType), data.count <= 65536,
-              let payload = try? JSONDecoder().decode(Payload.self, from: data),
-              !payload.names.isEmpty, payload.names.count <= 128,
-              let context = try? controller.transferContext(upload: false),
-              payload.lifetime == context.lifetime, payload.generation == context.generation, payload.revision == context.revision,
-              payload.service == context.serviceID,
-              payload.host == context.hostID, payload.path == context.path.bytes,
-              let names = try? payload.names.map({ try FileName(bytes: $0) }), Set(names).count == names.count else { return nil }
-        return Set(names)
+        guard let items = pasteboard.pasteboardItems, (1...128).contains(items.count),
+              let context = try? controller.transferContext(upload: false) else { return nil }
+        let current = snapshot(context)
+        var names = Set<FileName>()
+        for item in items {
+            guard let data = item.data(forType: remoteType), data.count <= SHA256.byteCount + 255,
+                  let name = try? FileName(bytes: Data(data.dropFirst(SHA256.byteCount))),
+                  data == rowData(name, snapshot: current), names.insert(name).inserted else { return nil }
+        }
+        return names
     }
 }
 

@@ -22,6 +22,7 @@ OpenLXSSH 是面向 Apple Silicon（arm64）与 macOS 26+ 的轻量原生 SSH / 
 - **进程共享资源**：`AppRepository`（SQLite）、`SecurityCoordinator`（Keychain 与私钥协调）、`SessionEnvironment`（信任库与运行时路径）。
 - **单窗口独立状态（`@Observable`）**：每个窗口拥有独立的 `AppModel`，下挂工作区路由（固定保险箱 / 固定 SFTP / 动态终端会话标签）、`SessionController`、`FilesController`、`LocalBrowserModel`、`VaultDesktopModel`、`SecurityViewModel` 与 `WorkspaceWindowChromeState`（仅 AppKit 标签拖拽协调器 `WorkspaceTabDragOwner` 为兼容同步拖拽单测保留 `ObservableObject`）。
 - **页面与资源解耦**：切换保险箱、SFTP 或终端标签只改变可见性与焦点，不中断已有 SSH 会话、不取消 SFTP 连接或丢弃传输队列。固定管理页不进入可关闭会话列表。
+- **窗口布局与拖动**：统一工具栏由 AppKit 原生布局红黄绿按钮；内容标签栏只读取 `contentLayoutRect` 和按钮边界，不修改系统控件。`WorkspaceWindow` 在按下时区分标签与空白区，标签拖动期间禁止系统移动窗口。`NativeOwnedSheetWindow` 仅在顶部手柄或指定的面板标题区域按下时接管拖动，用相对父窗口的偏移约束位置，保留原生 Sheet 链和退出审查。
 - **关闭与退出保护**：关闭单个窗口或退出应用（`⌘Q`）时，逐窗审查未保存的编辑器草稿与进行中的 SFTP 传输；用户可选择继续保留窗口，或取消活跃传输并等待安全清理完成后关闭。
 
 ## 3. 原生 SSH 终端与分屏
@@ -40,6 +41,7 @@ OpenLXSSH 是面向 Apple Silicon（arm64）与 macOS 26+ 的轻量原生 SSH / 
 ## 5. SFTP 与安全文件传输
 
 - **独立连接与认证复用**：SFTP 通过 `RemoteFileService` / `LibSSH2FileService` 与目标服务器直接建立连接，不依赖已打开的终端标签。连接时默认沿用所选主机已授权的密码或关联私钥，并支持仅对本次连接覆盖密码、口令或响应服务器交互式认证（Keyboard-Interactive / MFA）。
+- **跨栏拖放**：`NSTableView` 逐行提供拖放项。本地使用文件 URL；远端使用仅限应用内拖动的原始名称及上下文摘要。接收端逐项核对窗口生命周期、连接代次、浏览版本、服务、主机和路径；混合来源、重复名称、过期或超过 128 项时整批拒绝。提交前仍按当前目录条目和传输上下文检查。
 - **流式传输与调度**：`SafeTransferEngine` 与 `TransferManager` 负责目录扫描清单、冲突决策冻结与传输队列。并发闸门 `AsyncGate` 基于无轮询 FIFO `CheckedContinuation` 队列并接入 `CancellationToken`；默认 SFTP 读写块大小为 256 KiB。
 - **数据安全策略**：
   - 上传与下载先写入唯一临时文件，完成后再原子提交；默认冲突策略为“每次询问”（取消 / 替换 / 都保留），自动改名采用独占提交与有界重选，避免竞态误覆盖。

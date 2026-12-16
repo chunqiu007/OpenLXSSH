@@ -23,7 +23,9 @@ struct MainView: View {
         VStack(spacing: 0) {
             WorkspaceTabBar(model: model, windowChrome: windowChrome)
             IssueView(issue: model.issue) { model.issue = nil }.padding(.horizontal, 10)
-            Divider()
+            Rectangle()
+                .fill(model.workspacePage.sessionID == nil ? DesktopStyle.border : DesktopStyle.terminalActive)
+                .frame(height: 1).accessibilityHidden(true)
             ZStack {
                 NativeWorkspacePage(id: "workspace.page.vault", isVisible: model.workspacePage == .vault, appearance: managementAppearance) {
                     VaultWorkspacePage(app: model, transientConnection: { host, intent in
@@ -40,7 +42,7 @@ struct MainView: View {
         .padding(.top, windowChrome.topSafeInset)
         .background(DesktopStyle.background).foregroundStyle(.primary)
         .background(WorkspaceWindowChromeAnchor(state: windowChrome, terminal: model.workspacePage.sessionID != nil).frame(width: 0, height: 0))
-        .ignoresSafeArea(.container, edges: windowChrome.isIntegrated ? .top : [])
+        .ignoresSafeArea(.container, edges: .top)
         .frame(minWidth: 920, minHeight: 580)
         .preferredColorScheme(model.settings.theme == .system ? nil : (model.settings.theme == .dark ? .dark : .light))
         .task { if !model.didLoad { await model.reload() } }

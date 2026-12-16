@@ -62,21 +62,26 @@ private struct SessionSplitContainerView: View {
     let axis: TerminalSplitAxis
     let primary: SessionTab
     let secondary: SessionTab
+    @State private var primaryArea = SplitPaneArea()
+    @State private var secondaryArea = SplitPaneArea()
+
+    private func pane(_ tab: SessionTab, area: SplitPaneArea, peer: SplitPaneArea) -> some View {
+        SessionSplitPaneView(tab: tab, controller: controller, axis: axis, peer: peer)
+            .id(tab.id)
+            .overlay(SplitPaneMarker(area: area).accessibilityHidden(true))
+    }
+
     var body: some View {
         Group {
             if axis == .horizontal {
                 HSplitView {
-                    SessionSplitPaneView(tab: primary, controller: controller, axis: axis)
-                        .id(primary.id)
-                    SessionSplitPaneView(tab: secondary, controller: controller, axis: axis)
-                        .id(secondary.id)
+                    pane(primary, area: primaryArea, peer: secondaryArea)
+                    pane(secondary, area: secondaryArea, peer: primaryArea)
                 }
             } else {
                 VSplitView {
-                    SessionSplitPaneView(tab: primary, controller: controller, axis: axis)
-                        .id(primary.id)
-                    SessionSplitPaneView(tab: secondary, controller: controller, axis: axis)
-                        .id(secondary.id)
+                    pane(primary, area: primaryArea, peer: secondaryArea)
+                    pane(secondary, area: secondaryArea, peer: primaryArea)
                 }
             }
         }
@@ -86,10 +91,105 @@ private struct SessionSplitContainerView: View {
     }
 }
 
+/// Each split owns exactly two local drop surfaces. Use live, clipped AppKit
+/// geometry across the separate hosting views of HSplitView and VSplitView.
+@MainActor private final class SplitPaneArea {
+    // SwiftUI may update the outgoing axis after mounting its replacement.
+    // Only the single currently attached surface can receive a drop.
+    let markers = NSHashTable<SplitPaneMarkerView>.weakObjects()
+    func marker(in window: NSWindow) -> SplitPaneMarkerView? {
+        let visible = markers.allObjects.filter { $0.window === window && !$0.isHiddenOrHasHiddenAncestor && !$0.visibleRect.isEmpty }
+        return visible.count == 1 ? visible.first : nil
+    }
+}
+
+private struct SplitPaneMarker: NSViewRepresentable {
+    let area: SplitPaneArea
+    func makeNSView(context: Context) -> SplitPaneMarkerView { SplitPaneMarkerView() }
+    func updateNSView(_ view: SplitPaneMarkerView, context: Context) { view.area = area }
+    static func dismantleNSView(_ view: SplitPaneMarkerView, coordinator: ()) { view.area = nil }
+}
+
+@MainActor private final class SplitPaneMarkerView: NSView {
+    weak var area: SplitPaneArea? {
+        didSet {
+            guard oldValue !== area else { return }
+            oldValue?.markers.remove(self); area?.markers.add(self)
+        }
+    }
+    var highlighted = false { didSet { if oldValue != highlighted { needsDisplay = true } } }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func draw(_ dirtyRect: NSRect) {
+        guard highlighted else { return }
+        NSColor.controlAccentColor.withAlphaComponent(0.1).setFill()
+        bounds.fill()
+        NSColor.controlAccentColor.setStroke()
+        let outline = NSBezierPath(rect: bounds.insetBy(dx: 1, dy: 1))
+        outline.lineWidth = 2
+        outline.stroke()
+    }
+}
+
+private struct SplitPaneTitle: NSViewRepresentable {
+    let controller: SessionController
+    let peer: SplitPaneArea
+    let activate: () -> Void
+    func makeNSView(context: Context) -> SplitPaneTitleView { SplitPaneTitleView() }
+    func updateNSView(_ view: SplitPaneTitleView, context: Context) {
+        view.controller = controller; view.peer = peer; view.activate = activate
+    }
+    static func dismantleNSView(_ view: SplitPaneTitleView, coordinator: ()) {
+        view.cancelPress(); view.activate = nil
+    }
+}
+
+@MainActor private final class SplitPaneTitleView: NSView {
+    weak var controller: SessionController?
+    weak var peer: SplitPaneArea?
+    var activate: (() -> Void)?
+    private var press: (point: NSPoint, pair: TerminalSplitState)?
+    private weak var target: SplitPaneMarkerView?
+    private var dragging = false
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) {
+        cancelPress()
+        guard let pair = controller?.activeSplit, let window, event.window === window, window.attachedSheet == nil,
+              let marker = peer?.marker(in: window) else { return }
+        press = (event.locationInWindow, pair)
+        target = marker
+    }
+    private func overPeer(_ event: NSEvent) -> Bool {
+        guard let press, let target, let window, event.window === window, window.attachedSheet == nil,
+              controller?.workspaceVisible == true, controller?.activeSplit == press.pair,
+              target === peer?.marker(in: window) else { return false }
+        return target.visibleRect.contains(target.convert(event.locationInWindow, from: nil))
+    }
+    override func mouseDragged(with event: NSEvent) {
+        guard let press else { return }
+        let point = event.locationInWindow
+        if hypot(point.x - press.point.x, point.y - press.point.y) >= 5 { dragging = true }
+        target?.highlighted = dragging && overPeer(event)
+    }
+    override func mouseUp(with event: NSEvent) {
+        defer { cancelPress() }
+        guard let press, let window, event.window === window, window.attachedSheet == nil,
+              controller?.workspaceVisible == true, controller?.activeSplit == press.pair else { return }
+        if dragging {
+            if overPeer(event) { controller?.swapSplitPanes() }
+        } else if visibleRect.contains(convert(event.locationInWindow, from: nil)) { activate?() }
+    }
+    func cancelPress() {
+        target?.highlighted = false
+        press = nil; target = nil; dragging = false
+    }
+}
+
 private struct SessionSplitPaneView: View {
     let tab: SessionTab
     let controller: SessionController
     let axis: TerminalSplitAxis
+    let peer: SplitPaneArea
     private var isActive: Bool { controller.selectedTabID == tab.id }
     private var statusDotColor: Color {
         switch tab.state {
@@ -121,7 +221,10 @@ private struct SessionSplitPaneView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
-                .onTapGesture { activate() }
+                .overlay(SplitPaneTitle(controller: controller, peer: peer, activate: activate).accessibilityHidden(true))
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { activate() }
+                .help("点击聚焦，拖到另一个窗格交换位置")
 
                 HStack(spacing: 2) {
                     SplitHeaderIconButton(
@@ -130,7 +233,7 @@ private struct SessionSplitPaneView: View {
                         id: "split.toggleAxis." + tab.id.uuidString
                     ) { controller.toggleSplitAxis() }
                     SplitHeaderIconButton(
-                        symbol: "arrow.left.arrow.right",
+                        symbol: axis == .horizontal ? "arrow.left.arrow.right" : "arrow.up.arrow.down",
                         help: "交换分屏位置",
                         id: "split.swap." + tab.id.uuidString
                     ) { controller.swapSplitPanes() }

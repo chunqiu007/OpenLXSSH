@@ -1651,6 +1651,60 @@ extension NativeSessionAdapterTests {
             "An ordinary caller must retain AppKit's default; the new permission is explicit")
     }
 
+    func testSheetHandleMovesOnlyTheOwnedSheetAndDoubleClickRestoresPlacement() async throws {
+        _ = NSApplication.shared
+        let hosting = NSHostingController(rootView: Text("synthetic parent").frame(width: 700, height: 480)
+            .nativeSheet(item: .constant(DisposalSheetItem())) { _ in
+                TextField("synthetic editor", text: .constant("draft")).padding(24).frame(width: 320, height: 180)
+            })
+        let window = WorkspaceDragTestWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 480),
+            styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        window.contentViewController = hosting
+        window.center(); window.orderBack(nil)
+        defer { window.orderOut(nil); window.contentViewController = nil; window.close() }
+        try await wait {
+            guard let sheet = window.attachedSheet, let content = sheet.contentView else { return false }
+            content.layoutSubtreeIfNeeded()
+            return self.descendants(content).contains { $0 is NativeSheetHandleView && $0.visibleRect.width > 200 }
+        }
+        let sheet = try XCTUnwrap(window.attachedSheet as? NativeOwnedSheetWindow)
+        let content = try XCTUnwrap(sheet.contentView)
+        let handle = try XCTUnwrap(descendants(content).compactMap { $0 as? NativeSheetHandleView }.first)
+        let start = handle.convert(NSPoint(x: handle.bounds.midX, y: handle.bounds.midY), to: nil)
+        let original = sheet.frame, parent = window.frame
+        XCTAssertTrue(content.hitTest(content.superview?.convert(start, from: nil) ?? start) === handle)
+        XCTAssertFalse(handle.mouseDownCanMoveWindow)
+        XCTAssertFalse(sheet.isMovable)
+        XCTAssertFalse(sheet.isMovableByWindowBackground)
+        XCTAssertEqual(handle.bounds.height, 16, accuracy: 1)
+        let move = NSPoint(x: start.x + 72, y: start.y - 36)
+        sheet.sendEvent(try workspaceTabMouseEvent(.leftMouseDown, window: sheet, at: start))
+        sheet.sendEvent(try workspaceTabMouseEvent(.leftMouseDragged, window: sheet, at: move))
+        sheet.sendEvent(try workspaceTabMouseEvent(.leftMouseUp, window: sheet, at: start))
+        XCTAssertEqual(sheet.frame.minX, original.minX + 72, accuracy: 1)
+        XCTAssertEqual(sheet.frame.minY, original.minY - 36, accuracy: 1)
+        XCTAssertEqual(window.frame, parent)
+        XCTAssertTrue(window.dragEvents.isEmpty)
+        XCTAssertTrue(sheet.sheetParent === window && window.attachedSheet === sheet)
+        XCTAssertTrue(sheet.preventsApplicationTerminationWhenModal)
+
+        if let visible = window.screen?.visibleFrame {
+            let outside = NSPoint(x: start.x + visible.width, y: start.y + visible.height)
+            sheet.sendEvent(try workspaceTabMouseEvent(.leftMouseDown, window: sheet, at: start))
+            sheet.sendEvent(try workspaceTabMouseEvent(.leftMouseDragged, window: sheet, at: outside))
+            sheet.sendEvent(try workspaceTabMouseEvent(.leftMouseUp, window: sheet, at: start))
+            XCTAssertTrue(visible.contains(sheet.frame), "Keep the handle and actions reachable at the screen edges")
+        }
+        let reset = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: start, modifierFlags: [],
+            timestamp: 0, windowNumber: sheet.windowNumber, context: nil, eventNumber: 2, clickCount: 2, pressure: 1))
+        sheet.sendEvent(reset)
+        sheet.sendEvent(try workspaceTabMouseEvent(.leftMouseUp, window: sheet, at: start))
+        XCTAssertEqual(sheet.frame, original)
+        XCTAssertEqual(window.frame, parent)
+    }
+
     func testVaultNewHostSheetOptsIntoGlobalReviewWithoutWeakeningNestedPrompt() async throws {
         _ = NSApplication.shared
         let root = try AppDataLocation.canonical(FileManager.default.temporaryDirectory)
@@ -1757,7 +1811,9 @@ extension NativeSessionAdapterTests {
         })
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
         let windowBox = WeakHostedObject(window)
-        window.isReleasedWhenClosed = false; window.contentView = hosting
+        window.isReleasedWhenClosed = false
+        let root = try XCTUnwrap(window.contentView)
+        root.addSubview(hosting)
         defer { windowBox.value?.contentView = nil; windowBox.value?.close() }
         hosting.frame = NSRect(x: 0, y: 0, width: 500, height: 300); hosting.layoutSubtreeIfNeeded()
         let fields = descendants(hosting).compactMap { $0 as? NSTextField }
@@ -1770,7 +1826,7 @@ extension NativeSessionAdapterTests {
         let noSubmitDelegate = try XCTUnwrap(noSubmit.delegate as? NativeField.Coordinator)
         let pathDelegate = try XCTUnwrap(path.delegate as? NativeField.Coordinator)
         let editor = NSTextView(frame: NSRect(x: 0, y: 0, width: 100, height: 40))
-        hosting.addSubview(editor)
+        root.addSubview(editor)
         let command = #selector(NSResponder.insertNewline(_:))
         XCTAssertTrue(firstDelegate.control(first, textView: editor, doCommandBy: command))
         XCTAssertEqual(firstCapture.calls, 1); XCTAssertEqual(secondCapture.calls, 0); XCTAssertEqual(pathCapture.calls, 0)
@@ -1891,7 +1947,9 @@ extension NativeSessionAdapterTests {
         let capture = DisposalCapture()
         let hosting = NSHostingView(rootView: NativeButton(title: "继续", id: "test.default.return", isDefault: true) { capture.calls += 1 })
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false; window.contentView = hosting
+        window.isReleasedWhenClosed = false
+        let root = try XCTUnwrap(window.contentView)
+        root.addSubview(hosting)
         defer { window.close() }
         hosting.frame = NSRect(x: 0, y: 0, width: 500, height: 300); hosting.layoutSubtreeIfNeeded()
         let button = try XCTUnwrap(descendants(hosting).compactMap { $0 as? NativeActionButton }.first { $0.identifier?.rawValue == "test.default.return" })
@@ -1905,7 +1963,7 @@ extension NativeSessionAdapterTests {
         button.isEnabled = true
 
         let input = NSTextView(frame: NSRect(x: 0, y: 0, width: 100, height: 40))
-        hosting.addSubview(input)
+        root.addSubview(input)
         XCTAssertTrue(window.makeFirstResponder(input)); XCTAssertTrue(window.firstResponder === input)
         input.setMarkedText("测", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
         XCTAssertTrue(input.hasMarkedText())
@@ -2658,7 +2716,7 @@ extension NativeSessionAdapterTests {
         addTeardownBlock {
             await MainActor.run { transport.holdDrain = false; transport.cancel() }
             await connector.cancelAll(); await app.sessions.closeAll(); await app.files.closeForWindow()
-            await MainActor.run { window.close() }
+            await MainActor.run { app.windowClosed(); window.contentViewController = nil; window.close() }
             try await security.close(); try await repository.close()
             try FileManager.default.removeItem(at: root)
         }
@@ -2814,7 +2872,7 @@ extension NativeSessionAdapterTests {
         addTeardownBlock {
             await MainActor.run { transport.holdDrain = false; transport.cancel() }
             await connector.cancelAll(); await app.sessions.closeAll(); await app.files.closeForWindow()
-            await MainActor.run { window.close() }
+            await MainActor.run { app.windowClosed(); window.contentViewController = nil; window.close() }
             // Delete the exact synthetic host before the generated key's production cleanup.
             let metadata = try await repository.securityMetadata()
             if metadata.hosts.contains(where: { $0.id == hostID }) { try await repository.apply([.deleteHost(hostID)]) }
@@ -3587,6 +3645,9 @@ extension NativeSessionAdapterTests {
         defer { window.orderOut(nil); window.contentView = nil; window.close() }
         for size in [NSSize(width: 1000, height: 650), NSSize(width: 1280, height: 800), NSSize(width: 1440, height: 900)] {
             window.setFrame(NSRect(origin: window.frame.origin, size: size), display: true)
+            // Sample immediately, before the next run loop. A delayed manual
+            // correction can pass a settled-only check while visibly jumping.
+            let nativeCenters = buttons.map { window.frame.height - $0.convert($0.bounds, to: nil).midY }
             var previousGeometry: [NSRect]?
             try await wait {
                 hosting.layoutSubtreeIfNeeded()
@@ -3599,7 +3660,7 @@ extension NativeSessionAdapterTests {
                 let fixed = state.interactiveFrames.filter { abs($0.width - 90) < 1 && abs($0.height - 34) < 1 }.sorted { $0.minX < $1.minX }
                 let currentSize = abs(window.frame.width - size.width) < 1 && abs(window.frame.height - size.height) < 1
                 let stripAtContentTop = abs(stripRect.maxY - contentRect.maxY) < 1 && abs(stripRect.minX - contentRect.minX) < 1
-                    && abs(stripRect.width - contentRect.width) < 1 && abs(stripRect.height - DesktopStyle.barHeight) < 1
+                    && abs(stripRect.width - contentRect.width) < 1 && abs(stripRect.height - state.barHeight) < 1
                 let controlsAligned = buttonFrames.allSatisfy { abs($0.midY - stripRect.midY) < 1 }
                 let fixedAligned = fixed.count == 2 && fixed.allSatisfy { frame in
                     frame.minX >= state.leadingInset - 1 && abs(drag.convert(frame, to: nil).midY - stripRect.midY) < 1
@@ -3621,7 +3682,9 @@ extension NativeSessionAdapterTests {
             // An empty top accessory intercepts the underlying content's pointer
             // targets even when its own hitTest returns nil. The real bar is content.
             XCTAssertTrue(window.titlebarAccessoryViewControllers.isEmpty)
-            XCTAssertEqual(drag.bounds.height, DesktopStyle.barHeight, accuracy: 1)
+            XCTAssertEqual(window.toolbarStyle, .unified)
+            XCTAssertEqual(window.tabbingMode, .disallowed)
+            XCTAssertEqual(drag.bounds.height, contentRect.maxY - window.contentLayoutRect.maxY, accuracy: 1)
             XCTAssertEqual(stripRect.maxY, contentRect.maxY, accuracy: 1)
             XCTAssertEqual(stripRect.minX, contentRect.minX, accuracy: 1)
             XCTAssertEqual(stripRect.width, contentRect.width, accuracy: 1)
@@ -3647,13 +3710,14 @@ extension NativeSessionAdapterTests {
                 }
                 let frame = button.convert(button.bounds, to: nil)
                 XCTAssertEqual(frame.midY, stripRect.midY, accuracy: 1)
+                XCTAssertEqual(contentRect.maxY - frame.midY, nativeCenters[index], accuracy: 0.5)
                 XCTAssertGreaterThanOrEqual(state.leadingInset, frame.maxX - contentRect.minX + 11)
             }
             let fixed = state.interactiveFrames.filter { abs($0.width - 90) < 1 && abs($0.height - 34) < 1 }
             XCTAssertEqual(fixed.count, 2)
             for frame in fixed {
                 XCTAssertGreaterThanOrEqual(frame.minX, state.leadingInset - 1)
-                XCTAssertEqual(frame.midY, DesktopStyle.barHeight / 2, accuracy: 1)
+                XCTAssertEqual(frame.midY, state.barHeight / 2, accuracy: 1)
                 let fixedFrame = drag.convert(frame, to: nil)
                 for button in buttons {
                     let buttonFrame = button.convert(button.bounds, to: nil)
@@ -3718,7 +3782,7 @@ extension NativeSessionAdapterTests {
             XCTAssertFalse(state.canDrag(at: NSPoint(x: frame.midX, y: frame.midY), in: drag.bounds), "Tabs, close/overflow and new-connection controls keep their own gestures")
         }
         let blank = stride(from: state.leadingInset, to: drag.bounds.maxX, by: CGFloat(4))
-            .map { NSPoint(x: $0, y: DesktopStyle.barHeight / 2) }
+            .map { NSPoint(x: $0, y: state.barHeight / 2) }
             .first { state.canDrag(at: $0, in: drag.bounds) }
         XCTAssertNotNil(blank, "The unused part of this real top strip remains a native window-drag region")
         app.showWorkspace(.vault)
@@ -3784,10 +3848,13 @@ extension NativeSessionAdapterTests {
         let previousFrames = state.interactiveFrames
         state.interactiveFrames = [] // The tab still owns the press while preference geometry is stale.
         try send(.leftMouseDown, at: point(firstSource, fraction: 0.02))
+        XCTAssertFalse(window.isMovable, "The titlebar must not begin a window drag during a tab press")
+        XCTAssertFalse(firstSource.mouseDownCanMoveWindow)
         state.interactiveFrames = previousFrames
         try send(.leftMouseDragged, at: point(secondTarget, fraction: 0.75))
         XCTAssertEqual(secondTarget.highlightedEdge, .trailing)
         try send(.leftMouseUp, at: point(secondTarget, fraction: 0.75))
+        XCTAssertTrue(window.isMovable)
         XCTAssertEqual(app.sessions.tabs.map(\.id), [second, first, third])
 
         try await wait {

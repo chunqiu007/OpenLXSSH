@@ -84,7 +84,8 @@ struct VaultHostEditor: View {
             HStack(spacing: 12) {
                 DesktopGlyph(systemName: "server.rack", size: 36, prominent: true)
                 Text(draft.isNew ? "新建主机" : "编辑主机").font(.system(size: 21, weight: .semibold))
-                Spacer()
+                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                    .overlay(NativeSheetHandle(showsGrip: false).accessibilityHidden(true))
                 Button { requestClose() } label: { Image(systemName: "xmark").frame(width: 22, height: 22) }
                     .buttonStyle(.borderless).help("关闭").accessibilityLabel("关闭主机编辑")
             }.padding(.horizontal, 20).padding(.vertical, 14).background(DesktopStyle.panel)

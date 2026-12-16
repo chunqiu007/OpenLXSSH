@@ -123,7 +123,12 @@ private let sessionTabSpacing: CGFloat = 4
               let pressOwner, owner === pressOwner, tabID == pressTabID, order?() == pressOrder else { return false }
         return dragLeaseID == nil || pressOwner.activeLeaseID == dragLeaseID
     }
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        // Keep secondary clicks and accessibility on the underlying SwiftUI button.
+        guard workspaceWindow != nil, let event = NSApp?.currentEvent, canStartPress(with: event) else { return nil }
+        return super.hitTest(point)
+    }
 
     func containsTitle(at point: NSPoint, in window: NSWindow) -> Bool {
         self.window === window && !isHiddenOrHasHiddenAncestor && owner != nil && tabID != nil
@@ -380,7 +385,7 @@ struct WorkspaceTabBar: View {
             GeometryReader { space in
                 HStack(spacing: 4) {
                     if !sessions.tabs.isEmpty {
-                        sessionStrip(maximumWidth: max(0, space.size.width - newConnectionSize - 4))
+                        sessionStrip(maximumWidth: max(0, space.size.width - newConnectionSize - 4 - windowDragWidth))
                             .workspaceChromeControl()
                     }
                     Button { chooser = ConnectionChooserPresentation() } label: {
@@ -401,7 +406,7 @@ struct WorkspaceTabBar: View {
                 }.buttonStyle(.borderless).help("传输任务").accessibilityIdentifier("workspace.transfers").workspaceChromeControl()
             }
         }
-        .padding(.leading, windowChrome.leadingInset).padding(.trailing, 8).frame(height: DesktopStyle.barHeight)
+        .padding(.leading, windowChrome.leadingInset).padding(.trailing, 8).frame(height: windowChrome.barHeight)
         .foregroundStyle(DesktopStyle.barForeground)
         .background(model.workspacePage.sessionID != nil ? DesktopStyle.terminalChrome : DesktopStyle.managementBar)
         .coordinateSpace(name: "workspace.window.chrome")
@@ -424,6 +429,8 @@ struct WorkspaceTabBar: View {
         }
     }
     private let newConnectionSize: CGFloat = 30
+    // Leave a reliable drag surface even with a fully scrolled row of tabs.
+    private let windowDragWidth: CGFloat = 44
     private func sessionStrip(maximumWidth: CGFloat) -> some View {
         // Measure the entire row inside the scroll view so showing the arrows
         // does not reduce the width used to decide whether they are needed.
@@ -660,8 +667,8 @@ private struct WorkspaceSessionTab: View {
                         .fill(statusDotColor)
                         .frame(width: 5, height: 5)
                     Text(statusLabel)
-                        .font(.system(size: 9))
-                        .foregroundStyle(DesktopStyle.barSecondary.opacity(0.9))
+                        .font(.system(size: 10))
+                        .foregroundStyle(DesktopStyle.barSecondary)
                         .lineLimit(1)
                 }
             }
@@ -684,6 +691,13 @@ private struct WorkspaceSessionTab: View {
                 .stroke(focusedAction != nil ? DesktopStyle.barForeground : (active ? Color.white.opacity(0.14) : (hovered ? Color.white.opacity(0.08) : .clear)), lineWidth: 1)
                 .allowsHitTesting(false)
         )
+        .overlay(alignment: .bottom) {
+            if active {
+                Capsule().fill(DesktopStyle.tabIndicator)
+                    .frame(height: 2).padding(.horizontal, 10)
+                    .allowsHitTesting(false).accessibilityHidden(true)
+            }
+        }
         .opacity(dragging ? 0.55 : 1)
         .onHover { hovered = $0 }
         .help(helpText)
@@ -777,7 +791,8 @@ private struct ConnectionChooser: View {
             HStack(spacing: 12) {
                 DesktopGlyph(systemName: "terminal", size: 36, prominent: true)
                 Text("新连接").font(.system(size: 21, weight: .semibold))
-                Spacer()
+                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                    .overlay(NativeSheetHandle(showsGrip: false).accessibilityHidden(true))
                 Button("新建主机…") { dismiss(); model.showWorkspace(.vault); model.sendWorkspaceCommand(.newHost) }
             }
             DesktopSearchField(placeholder: "搜索名称、地址或用户名", id: "connection.search", text: $search,

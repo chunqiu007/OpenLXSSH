@@ -3,14 +3,19 @@ import Observation
 import SwiftUI
 import OpenLXSSHCore
 
-/// The native titlebar owns the real window buttons. The single content tab strip
-/// draws through the transparent titlebar without an empty accessory intercepting it.
+/// AppKit lays out the traffic lights in a unified toolbar. The interactive strip
+/// remains in the content view; never move or reparent system-owned controls.
 @MainActor enum WorkspaceWindowChrome {
     static func configure(_ window: NSWindow) {
         window.styleMask.insert(.fullSizeContentView)
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.titlebarSeparatorStyle = .none
+        window.tabbingMode = .disallowed
+        window.toolbarStyle = .unified
+        let toolbar = NSToolbar(identifier: "OpenLXSSH.workspace")
+        toolbar.displayMode = .iconOnly
+        window.toolbar = toolbar
         window.isMovableByWindowBackground = false
         window.backgroundColor = background(terminal: false)
     }
@@ -24,26 +29,45 @@ import OpenLXSSHCore
     weak var chromeDragRegion: WorkspaceChromeDragView?
     private let tabDragSources = NSHashTable<WorkspaceTabDragSourceView>.weakObjects()
     private var pressedTab: WorkspaceTabDragSourceView?
+    private var restoreMovability = false
+
+    private func endTabPress() {
+        pressedTab = nil
+        if restoreMovability { isMovable = true; restoreMovability = false }
+    }
+
+    override func resignKey() {
+        pressedTab?.cancelTracking(duringTeardown: true)
+        endTabPress()
+        super.resignKey()
+    }
 
     func registerTabDragSource(_ source: WorkspaceTabDragSourceView) { tabDragSources.add(source) }
-    func unregisterTabDragSource(_ source: WorkspaceTabDragSourceView) { tabDragSources.remove(source) }
+    func unregisterTabDragSource(_ source: WorkspaceTabDragSourceView) {
+        if pressedTab === source { endTabPress() }
+        tabDragSources.remove(source)
+    }
 
     override func sendEvent(_ event: NSEvent) {
         switch event.type {
         case .leftMouseDown:
             pressedTab?.cancelTracking()
-            pressedTab = nil
+            endTabPress()
             if event.window === self, attachedSheet == nil, NSApp.modalWindow == nil {
                 let sources = tabDragSources.allObjects.filter { $0.containsTitle(at: event.locationInWindow, in: self) }
                 if let source = sources.first {
                     if sources.count == 1, source.canStartPress(with: event) {
                         if !isKeyWindow { makeKeyAndOrderFront(nil) }
-                        // Route the entire press before AppKit can hand it to the titlebar.
+                        // A transparent titlebar is still a system drag surface. Do not let
+                        // the window server take over halfway through a captured press.
+                        restoreMovability = isMovable
+                        if restoreMovability { isMovable = false }
                         pressedTab = source
                         source.mouseDown(with: event)
                         return
                     }
-                } else if isMovable, !styleMask.contains(.fullScreen),
+                } else if event.clickCount == 1, !event.modifierFlags.contains(.control),
+                          isMovable, !styleMask.contains(.fullScreen),
                           chromeDragRegion?.containsDragPoint(event.locationInWindow) == true {
                     if !isKeyWindow { makeKeyAndOrderFront(nil) }
                     performDrag(with: event)
@@ -57,7 +81,7 @@ import OpenLXSSHCore
             }
         case .leftMouseUp:
             if let pressedTab {
-                self.pressedTab = nil
+                endTabPress()
                 pressedTab.mouseUp(with: event)
                 return
             }
@@ -69,12 +93,16 @@ import OpenLXSSHCore
 }
 
 @Observable @MainActor final class WorkspaceWindowChromeState {
-    private(set) var leadingInset: CGFloat = 8
+    private(set) var leadingInset: CGFloat = 91
+    private(set) var barHeight = DesktopStyle.barHeight
     private(set) var topSafeInset: CGFloat = 0
     private(set) var isIntegrated = false
     @ObservationIgnored var interactiveFrames: [CGRect] = []
 
-    func update(leading: CGFloat, top: CGFloat) {
+    func update(leading: CGFloat, top: CGFloat, height: CGFloat) {
+        if abs(barHeight - height) > 0.25 {
+            barHeight = height
+        }
         if abs(leadingInset - leading) > 0.25 {
             leadingInset = leading
         }
@@ -90,7 +118,8 @@ import OpenLXSSHCore
         isIntegrated
             && bounds.contains(point)
             && point.x >= leadingInset
-            && !interactiveFrames.contains(where: { $0.contains(point) })
+            && !interactiveFrames.isEmpty
+            && !interactiveFrames.contains { point.x >= $0.minX - 2 && point.x <= $0.maxX + 2 }
     }
 }
 
@@ -156,8 +185,7 @@ struct WorkspaceWindowChromeAnchor: NSViewRepresentable {
                 observedWindow = window
                 let notifications: [Notification.Name] = [
                     NSWindow.didResizeNotification,
-                    NSWindow.didBecomeKeyNotification,
-                    NSWindow.didResignKeyNotification,
+                    NSWindow.didChangeBackingPropertiesNotification,
                     NSWindow.didEnterFullScreenNotification,
                     NSWindow.didExitFullScreenNotification,
                     NSWindow.didChangeScreenNotification
@@ -192,28 +220,16 @@ struct WorkspaceWindowChromeAnchor: NSViewRepresentable {
             let buttons = [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton]
                 .compactMap { window.standardWindowButton($0) }
 
-            // Public standard buttons retain their native parent/actions/tracking.
-            // Align them with the single content tab strip after native layout.
-            if !fullScreen {
-                for button in buttons {
-                    guard let parent = button.superview else { continue }
-                    let current = button.convert(button.bounds, to: nil)
-                    let target = NSRect(
-                        x: current.minX,
-                        y: contentRect.maxY - DesktopStyle.barHeight / 2 - current.height / 2,
-                        width: current.width,
-                        height: current.height
-                    )
-                    let frame = parent.convert(target, from: nil)
-                    if abs(frame.minY - button.frame.minY) > 0.25 {
-                        button.setFrameOrigin(frame.origin)
-                    }
-                }
-            }
-
-            let controlsRight = buttons.map { $0.convert($0.bounds, to: nil).maxX - contentRect.minX }.max() ?? 0
-            let safeLeft = content.safeAreaInsets.left
-            state.update(leading: max(8 + safeLeft, controlsRight + 12), top: topInset)
+            // Full-screen toolbar reveal and display changes can transiently report
+            // a zero/partial titlebar. Keep the settled strip until layout is usable.
+            let nativeHeight = contentRect.maxY - window.contentLayoutRect.maxY
+            let height = !fullScreen && (40...64).contains(nativeHeight) ? nativeHeight : state.barHeight
+            let controlsRight = buttons.compactMap { button -> CGFloat? in
+                guard button.window === window, button.superview != nil else { return nil }
+                return button.convert(button.bounds, to: nil).maxX - contentRect.minX
+            }.max() ?? 0
+            let measured = controlsRight > 0 && !fullScreen ? controlsRight + 12 : state.leadingInset
+            state.update(leading: max(8 + content.safeAreaInsets.left, measured), top: topInset, height: height)
         }
 
         private func stopObserving() {
@@ -289,7 +305,7 @@ struct WorkspaceWindowDragRegion: NSViewRepresentable {
 }
 
 enum DesktopStyle {
-    static let barHeight: CGFloat = 48
+    static let barHeight: CGFloat = 52
     static let spacing: CGFloat = 8
     static let cornerRadius: CGFloat = 8
     static let panel = adaptive(light: "#FEFEFC", dark: "#242C2D")
@@ -310,6 +326,7 @@ enum DesktopStyle {
     static let terminalBackground = Color(nsColor: NSColor(sessionHex: "#141821"))
     static let terminalChrome = Color(nsColor: NSColor(sessionHex: "#1B212E"))
     static let terminalActive = Color(nsColor: NSColor(sessionHex: "#2D374B"))
+    static let tabIndicator = Color(nsColor: NSColor(sessionHex: "#89CDB8"))
     static let barSecondary = Color(nsColor: NSColor(sessionHex: "#BBC3D6"))
     static let barForeground = Color(nsColor: NSColor(sessionHex: "#E4E8ED"))
     static let statusGreen = Color(nsColor: .systemGreen)
@@ -538,7 +555,7 @@ struct NativeSheetPresenter<Item: Identifiable, Content: View>: NSViewRepresenta
         private var content: ((Item) -> Content)?
         private weak var anchor: SheetAnchorView?
         private var sheet: NSWindow?
-        private var hosting: NSHostingController<Content>?
+        private var hosting: NSViewController?
         private var presentedID: Item.ID?
         private var scheduled = false
         private var active = true
@@ -605,7 +622,9 @@ struct NativeSheetPresenter<Item: Identifiable, Content: View>: NSViewRepresenta
             // reference there. Resolve the living anchor's window only after the
             // existing MainActor turn has unwound that destruction traversal.
             guard let anchor, let parent = anchor.window, parent.isVisible else { return }
-            let hosting = NSHostingController(rootView: content(value))
+            let hosting = NSHostingController(rootView: content(value).overlay(alignment: .top) {
+                NativeSheetHandle().frame(height: 16).padding(.horizontal, 12)
+            })
             let sheet = NativeOwnedSheetWindow(contentViewController: hosting)
             // Only presentations enrolled in the app's global review or cancellation flow opt in.
             // Other owned sheets retain AppKit's default termination protection.
@@ -620,6 +639,8 @@ struct NativeSheetPresenter<Item: Identifiable, Content: View>: NSViewRepresenta
                 return self.onAttemptDismiss?() ?? true
             }
             sheet.styleMask = [.titled]
+            sheet.isMovable = false
+            sheet.isMovableByWindowBackground = false
             sheet.title = "OpenLXSSH"
             sheet.isReleasedWhenClosed = false
             self.hosting = hosting
@@ -675,7 +696,99 @@ struct NativeSheetPresenter<Item: Identifiable, Content: View>: NSViewRepresenta
     }
 }
 
+/// A sheet must remain a real AppKit sheet for modality, nested prompts and
+/// close review. Its top padding is a drag surface, never a parent-window drag.
+struct NativeSheetHandle: NSViewRepresentable {
+    var showsGrip = true
+    func makeNSView(context: Context) -> NativeSheetHandleView {
+        let view = NativeSheetHandleView()
+        view.toolTip = "拖动调整面板位置，双击复位"
+        view.setAccessibilityElement(false)
+        return view
+    }
+    func updateNSView(_ view: NativeSheetHandleView, context: Context) { view.showsGrip = showsGrip }
+}
+
+@MainActor final class NativeSheetHandleView: NSView {
+    var showsGrip = true { didSet { if showsGrip != oldValue { needsDisplay = true } } }
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func resetCursorRects() {
+        addCursorRect(visibleRect, cursor: .openHand)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard showsGrip else { return }
+        NSColor.tertiaryLabelColor.setFill()
+        let grip = NSRect(x: bounds.midX - 18, y: bounds.midY - 2, width: 36, height: 4)
+        NSBezierPath(roundedRect: grip, xRadius: 2, yRadius: 2).fill()
+    }
+}
+
 @MainActor final class NativeOwnedSheetWindow: NSWindow {
+    private var centerOffset: NSPoint?
+    private var grabPoint: NSPoint?
+
+    override func sendEvent(_ event: NSEvent) {
+        // Claim only presses on the grip, before AppKit routes a sheet drag to
+        // its parent. Editing, selection and all other clicks stay with AppKit.
+        switch event.type {
+        case .leftMouseDown:
+            grabPoint = nil
+            if event.window === self, attachedSheet == nil, sheetParent?.attachedSheet === self,
+               let contentView, let parent = contentView.superview,
+               contentView.hitTest(parent.convert(event.locationInWindow, from: nil)) is NativeSheetHandleView {
+                if event.clickCount == 2 { reposition(to: nil) }
+                else { grabPoint = event.locationInWindow }
+                return
+            }
+        case .leftMouseDragged:
+            if let grabPoint, event.window === self {
+                let pointer = convertPoint(toScreen: event.locationInWindow)
+                reposition(to: NSPoint(x: pointer.x - grabPoint.x, y: pointer.y - grabPoint.y))
+                return
+            }
+        case .leftMouseUp:
+            if grabPoint != nil { grabPoint = nil; return }
+        default: break
+        }
+        super.sendEvent(event)
+    }
+
+    override func resignKey() {
+        grabPoint = nil
+        super.resignKey()
+    }
+
+    private func reposition(to origin: NSPoint?) {
+        guard let parent = sheetParent, parent.attachedSheet === self, attachedSheet == nil else { return }
+        centerOffset = origin.map {
+            NSPoint(x: $0.x + frame.width / 2 - parent.frame.midX, y: $0.y + frame.height / 2 - parent.frame.midY)
+        }
+        // AppKit recenters attached sheets during setFrame, before constraining
+        // the final frame. Apply our parent-relative offset only at that step.
+        setFrame(NSRect(origin: origin ?? frame.origin, size: frame.size), display: true)
+        if origin != nil {
+            centerOffset = NSPoint(x: frame.midX - parent.frame.midX, y: frame.midY - parent.frame.midY)
+        }
+    }
+
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        guard let centerOffset, let parent = sheetParent else {
+            return super.constrainFrameRect(frameRect, to: screen)
+        }
+        var rect = frameRect
+        rect.origin.x = parent.frame.midX + centerOffset.x - rect.width / 2
+        rect.origin.y = parent.frame.midY + centerOffset.y - rect.height / 2
+        let display = parent.screen ?? screen
+        if let bounds = display?.visibleFrame {
+            // If a panel is larger than the display, keep its grip reachable.
+            rect.origin.x = max(bounds.minX, min(rect.minX, bounds.maxX - rect.width))
+            rect.origin.y = min(bounds.maxY - rect.height, max(rect.minY, bounds.minY))
+        }
+        return super.constrainFrameRect(rect, to: display)
+    }
+
     /// Return false to retain the editor. An async save/discard/cancel flow may
     /// be requested by this hook, then finish by clearing the owning item.
     var onAttemptDismiss: (@MainActor () -> Bool)?

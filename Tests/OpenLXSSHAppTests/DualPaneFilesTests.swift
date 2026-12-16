@@ -317,7 +317,19 @@ import OpenLXSSHFiles
         let context = try model.transferContext(upload: false)
         let rows = model.entries
         let pasteboard = NSPasteboard.withUniqueName(); defer { pasteboard.releaseGlobally() }
-        pasteboard.writeObjects([FilesPaneDrag.remote(rows: rows, context: context)])
+        XCTAssertEqual(rows.count, 2)
+        func item(_ row: Int) -> NSPasteboardWriting { FilesPaneDrag.remote(entry: rows[row], context: context) }
+        pasteboard.writeObjects([item(0), item(0)])
+        XCTAssertNil(FilesPaneDrag.remoteNames(pasteboard, controller: model), "Reject duplicate names")
+        pasteboard.clearContents(); pasteboard.writeObjects([item(0), root as NSURL])
+        XCTAssertNil(FilesPaneDrag.remoteNames(pasteboard, controller: model), "Never accept just the first drag item")
+        let tampered = try XCTUnwrap(item(1) as? NSPasteboardItem)
+        var data = try XCTUnwrap(tampered.data(forType: FilesPaneDrag.remoteType))
+        data[data.count - 1] ^= 1
+        tampered.setData(data, forType: FilesPaneDrag.remoteType)
+        pasteboard.clearContents(); pasteboard.writeObjects([item(0), tampered])
+        XCTAssertNil(FilesPaneDrag.remoteNames(pasteboard, controller: model), "Do not partially accept a modified selection")
+        pasteboard.clearContents(); pasteboard.writeObjects([item(0), item(1)])
         XCTAssertEqual(FilesPaneDrag.remoteNames(pasteboard, controller: model), Set(rows.map(\.name)))
         model.browse(try RemotePath("/child")); await model.waitUntilCurrentWorkCompletes()
         XCTAssertNil(FilesPaneDrag.remoteNames(pasteboard, controller: model))

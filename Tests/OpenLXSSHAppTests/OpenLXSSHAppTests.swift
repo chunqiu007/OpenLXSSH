@@ -1420,6 +1420,8 @@ extension OpenLXSSHAppTests {
         let addedAfterClose = sample("added-after-window2-close")
         XCTAssertTrue(awaiting: await primary.saveHost(addedAfterClose, isNew: true))
         XCTAssertTrue(primary.connectionHosts.contains(where: { $0.id == addedAfterClose.id }))
+        XCTAssertFalse(secondary.connectionHosts.contains(where: { $0.id == addedAfterClose.id }),
+                       "A retained, closed window must not keep refreshing from shared commits")
     }
 
     func testMultiWindowRepositoryCommitSynchronizesLiveAcrossWindows() async throws {

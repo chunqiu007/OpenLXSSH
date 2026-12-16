@@ -175,10 +175,19 @@ final class InitialDirectoryTests: XCTestCase, @unchecked Sendable {
         let service = try LibSSH2FileService(connectedSocket: sockets[0])
         let token = CancellationToken(); token.cancel()
         await assertFailure(.cancelled) { try await service.initialDirectory(token: token) }
-        await assertFailure(.closed) { try await service.initialDirectory(token: CancellationToken()) }
+        // Pre-admission cancellation leaves the socket open and idle.
         var byte: UInt8 = 0
-        XCTAssertEqual(recv(sockets[1], &byte, 1, MSG_DONTWAIT), -1)
-        XCTAssertEqual(errno, EAGAIN, "No handshake, authentication or SFTP packet may have been sent")
+        let count = recv(sockets[1], &byte, 1, MSG_DONTWAIT), code = errno
+        XCTAssertEqual(count, -1)
+        XCTAssertEqual(code, EAGAIN)
+        XCTAssertNil(service.terminalFailure)
+
+        // Once admitted, sftp-not-ready is terminal. The owner shuts down the
+        // socket before returning; EOF without any preceding bytes is required.
+        await assertFailure(.closed) { try await service.initialDirectory(token: CancellationToken()) }
+        XCTAssertEqual(service.terminalFailure, FileServiceError(.closed, operation: "sftp-not-ready"))
+        XCTAssertEqual(recv(sockets[1], &byte, 1, MSG_DONTWAIT), 0,
+                       "No handshake, authentication or SFTP packet may precede EOF")
         await service.close()
         await assertFailure(.cancelled) { try await service.initialDirectory(token: CancellationToken()) }
     }

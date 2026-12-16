@@ -455,10 +455,10 @@ struct AppIssue: Identifiable, Equatable {
         if !observingMetadata {
             observingMetadata = true
             let stream = await repository.metadataChanges()
+            guard generation == lifetime else { return false }
             metadataObservation = Task { [weak self] in
                 for await _ in stream {
-                    guard !Task.isCancelled else { return }
-                    guard let lifetime = self?.generation else { return }
+                    guard !Task.isCancelled, self?.generation == lifetime else { return }
                     let metadata = try? await self?.repository.securityMetadata()
                     guard !Task.isCancelled else { return }
                     guard let self, lifetime == generation else { continue }
@@ -736,6 +736,9 @@ struct AppIssue: Identifiable, Equatable {
         windowCloseReviews.invalidate()
         workspaceNavigationGuard = nil
         generation += 1
+        // AppKit may retain a closed window's model. Later commits in other
+        // windows must not restart reads until an explicit reload subscribes again.
+        metadataObservation?.cancel(); metadataObservation = nil; observingMetadata = false
         reloadFlight?.task.cancel(); reloadFlight = nil
         sessionRouter?.closeAll()
         connectionNotice = nil; vaultHostFocusRequest = nil; selectedHostID = nil; search = ""; selection = .all

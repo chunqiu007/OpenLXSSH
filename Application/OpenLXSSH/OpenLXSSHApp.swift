@@ -520,7 +520,7 @@ import OpenLXSSHTransport
         windowRegistry.windows.append(managed)
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-        Task { await model.reload() }
+        // MainView.task owns the initial load and its cancellation on teardown.
         return managed
     }
 

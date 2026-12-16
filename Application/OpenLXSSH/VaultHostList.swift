@@ -32,6 +32,8 @@ struct VaultHostList: NSViewRepresentable {
         table.setDraggingSourceOperationMask(.move, forLocal: true)
         table.setDraggingSourceOperationMask([], forLocal: false)
         table.delegate = context.coordinator; table.dataSource = context.coordinator
+        table.target = context.coordinator
+        table.doubleAction = #selector(Coordinator.openClickedRow(_:))
         table.openRow = { [weak coordinator = context.coordinator] row in coordinator?.open(row) }
         table.focusedRow = { [weak coordinator = context.coordinator] in
             guard let coordinator, let id = coordinator.parent.model.focusedID else { return nil }
@@ -87,6 +89,13 @@ struct VaultHostList: NSViewRepresentable {
             let focused = parent.model.hosts.indices.contains(row) ? parent.model.hosts[row].id : nil
             parent.model.setSelection(ids, focused: focused)
         }
+        @objc func openClickedRow(_ table: NSTableView) {
+            let row = table.clickedRow
+            guard parent.model.hosts.indices.contains(row) else { return }
+            table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            syncSelection()
+            open(row)
+        }
         func open(_ row: Int) {
             guard parent.model.hosts.indices.contains(row) else { return }
             parent.action(.connect(parent.model.hosts[row].id, .reuse))
@@ -125,15 +134,6 @@ struct VaultHostList: NSViewRepresentable {
     var focusedRow: (() -> Int?)?
     var selectionChanged: (() -> Void)?
     var menuBuilder: ((Int) -> NSMenu?)?
-    override func mouseDown(with event: NSEvent) {
-        let row = row(at: convert(event.locationInWindow, from: nil))
-        if event.clickCount == 2, row >= 0, row < numberOfRows {
-            selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-            selectionChanged?(); openRow?(row); return
-        }
-        super.mouseDown(with: event)
-        selectionChanged?()
-    }
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 36 || event.keyCode == 76 {
             if let row = focusedRow?(), row >= 0 { openRow?(row) }
