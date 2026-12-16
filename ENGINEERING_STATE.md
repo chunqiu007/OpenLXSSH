@@ -1,6 +1,15 @@
 # OpenLXSSH — 工程状态
 
-更新：2026-12-02（Asia/Shanghai）。本文件记录 `main` 分支当前工程基线、验证结果与已知限制；**2.0.4 及以前的历史阶段工程日志与报告已完整归档于 Git 标签 `v2.0.4`（`ac8b967`）及提交 `084b043`**。
+更新：2026-12-16（Asia/Shanghai）。本文件记录 `main` 分支当前工程基线、验证结果与已知限制；**2.0.4 及以前的历史阶段工程日志与报告已完整归档于 Git 标签 `v2.0.4`（`ac8b967`）及提交 `084b043`**。
+
+## 2026-12-16　2.5.4 发布验证与 macOS 27.3 窗口适配
+
+- 本机为 macOS 27.3（26C62）、Apple Silicon，使用 Xcode 26.3 / macOS 26.2 SDK，最低部署目标仍为 26.0。普通标题栏的系统按钮中心距顶部 16 点，旧实现异步改成 24 点，容易和系统重排冲突。现在由 AppKit 统一工具栏布局按钮，内容只读几何信息，三个窗口尺寸同时检查即时位置与稳定后位置。
+- 拖动 SSH 标签、分屏窗格标题和自有面板手柄分别执行排序、交换窗格、单独移动面板。面板仍是原生 Sheet，保留嵌套提示与关闭审查。保险箱改用原生双击操作，SFTP 改为逐行拖放、整批校验。启动只由主视图发起首次读取，关闭窗口时取消配置订阅。
+- 应用层 466 项全量测试通过。隔离窗口测试覆盖标题栏、标签顺序与边缘滚动、面板移动/复位/屏幕边界和两种分屏方向；生成密钥后的资源释放、跨窗关闭、订阅重建和分屏重挂载共 5 项各重复 3 次通过。包测试共 456 项通过（Core 83、Trust 59、Security 51、Transport 13、Files 离线 250，排除 `ScopedTrialLiveTests`）。本机日志和合成数据截图在 `DerivedData/WindowQA27/`。
+- 本版包含提交 `a0058cf`。升级版本号至 2.5.4（build 12）后，重新执行应用测试 466 项全部通过。精简 Release 构建已关闭调试信息生成和测试支持，启用死代码剥离，签名前再次剥离符号。
+- DMG 已只读挂载核验版本、架构、最低系统、应用及镜像签名、依赖与文件一致性。包内只有一个可执行文件，不含 dSYM、DWARF 调试段、测试包或性能分析数据。打包记录在 `DerivedData/Publish-2.5.4/`。
+- 尚未实测 macOS 26 设备、跨显示器与全屏切换、触控板手势或真实远端 SSH/SFTP。
 
 ## 2026-12-02　2.5.3 发布验证
 
@@ -41,7 +50,7 @@
 ## 当前目标与交付基线
 
 - **产品定位**：Apple Silicon（arm64）/ macOS 26+ 原生轻量 SSH + SFTP 桌面客户端（Swift 6、SwiftUI + AppKit、静态 `libssh2 + OpenSSL`、SwiftTerm、GRDB/SQLite、现代本机 Keychain v2）。
-- **最新已发布包**为 **2.5.3（build 11）**，标签 `v2.5.3`，`OpenLXSSH-2.5.3-arm64.dmg`（6,382,219 B，SHA-256 `40ef63bd229c62d38c80d3066e5827cf5b01ebb2cb9c6f2d89f1dacc122529b2`）。使用 Developer ID 离线签名，未经 Apple 公证。
+- **最新已发布包**为 **2.5.4（build 12）**，标签 `v2.5.4`，`OpenLXSSH-2.5.4-arm64.dmg`（6,392,487 B，SHA-256 `9f41b54e41fa8ac4bf336280f64d84abded938158b80bbec592a1bc61ab3f9ad`）。使用 Developer ID 离线签名，未经 Apple 公证。
 - **活文档索引**：[需求说明](docs/requirements.md) · [架构说明](docs/architecture.md) · [用户指南](docs/user-guide.md) · [ADR-20261122](docs/adr/20261122-streamline-and-modern-keychain.md)。
 
 ## `main` 分支里程碑（M1–M6，位于 `v2.0.4` 之上）
@@ -71,8 +80,8 @@
 - **未覆盖范围**：M1–M6 尚未连接真实远端 SSH/SFTP 服务器复测，也未在第二台 Mac 上做安装/升级人工回归；为保护本机真实 `Application Support` 数据，未直接启动未隔离的 `OpenLXSSH.app`。
 - **Keychain v2 升级说明**：从 2.0.4（v1 命名空间）升级至 2.5 的 v2（`org.openlxssh.credentials.v2`）时，旧凭据不静默迁移，且 SSH 连接弹窗为「仅本次使用，不保存」；升级后如需重新记住密码，在「保险箱」编辑对应主机并勾选「记住密码」；如需重新记住加密私钥口令，在「密钥与凭据」选择对应私钥并点击「记住口令…」/「重新记住口令…」。
 - **应用回归**：移除了鼠标中键关闭标签及其测试。四项 SFTP 回归现已覆盖实际传输中心的最小窗口布局、原始路径字节与扫描取消、切换主机时拦截尚未提交的旧重命名。
-- **历史包测试失败**：`InitialDirectoryTests.testNativeOwnerWithoutSFTPDoesNotResolveOrSendAnyBytes`（始于 `9e405ad`）。
+- **历史包测试已修正**：`InitialDirectoryTests.testNativeOwnerWithoutSFTPDoesNotResolveOrSendAnyBytes` 分阶段验证：调用前取消时套接字无数据且仍开放（`EAGAIN`）；进入操作后遇到 `sftp-not-ready` 时应由原生所有者关闭，零字节后直接收到 EOF。未改动传输层行为。
 
 ## 下一步
 
-- 在可用的隔离服务器和第二台 Mac 上复核 2.5.3 安装、升级、SSH 认证与 SFTP 传输。
+- 在可用的隔离服务器和第二台 Mac 上复核 2.5.4 安装、升级、SSH 认证与 SFTP 传输。
