@@ -4,13 +4,21 @@
 
 OpenLXSSH is a lightweight, native **SSH and SFTP client for Apple Silicon Macs**. It runs on M-series chips with **macOS 26 or later**. The desktop app uses SwiftUI and AppKit, with no Electron runtime or cloud account required.
 
-## Download Release 2.5.4
+## Download Release 2.6.0
 
-[Download the Apple Silicon DMG](https://github.com/chunqiu007/OpenLXSSH/releases/download/v2.5.4/OpenLXSSH-2.5.4-arm64.dmg) · [Release notes](https://github.com/chunqiu007/OpenLXSSH/releases/tag/v2.5.4)
+[Download the Apple Silicon DMG](https://github.com/chunqiu007/OpenLXSSH/releases/download/v2.6.0/OpenLXSSH-2.6.0-arm64.dmg) · [Release notes](https://github.com/chunqiu007/OpenLXSSH/releases/tag/v2.6.0)
 
-Open the DMG, drag OpenLXSSH into Applications, and launch it from there. The image contains app version **2.5.4 (build 12)**. It is signed offline with Developer ID and has not been notarized by Apple.
+Open the DMG, drag OpenLXSSH into Applications, and launch it from there. The image contains app version **2.6.0 (build 13)**. It is signed offline with Developer ID and has not been notarized by Apple.
+
+Version 2.6.0 upgrades the local host database. If you may need to downgrade, quit the previous version and back up the data directory first. See the [upgrade guide](docs/user-guide.md#安装升级与卸载) (Chinese).
 
 When upgrading from 2.0.4, saved passwords and key passphrases do not migrate automatically to the new Keychain storage. To save a password again, edit its host in the vault. To save a passphrase again, select its key in the keys and credentials view.
+
+## Working through a VPN interruption
+
+OpenLXSSH first tries to keep the original SSH connection alive. If the connection fails, it automatically signs in again in the same tab by default. Ordinary SSH opens a new shell. Check your working directory and container before continuing.
+
+To return to a running shell, directory, or container, enable **automatic reconnect with tmux** in the host’s advanced settings before you connect. The login host must have tmux installed and permit remote commands. Each tab gets a separate session. See the [recovery guide](docs/user-guide.md#断线与恢复) (Chinese).
 
 ## Memory usage
 
@@ -27,7 +35,7 @@ See [User Guide](docs/user-guide.md) and [Architecture](docs/architecture.md) (C
 
 ## Help test OpenLXSSH
 
-1. Install and launch Release 2.5.4 on an M-series Mac. Add a host you have permission to test, verify its fingerprint, and try the authentication method you normally use.
+1. Install and launch Release 2.6.0 on an M-series Mac. Add a host you have permission to test, verify its fingerprint, and try the authentication method you normally use.
 2. Open and switch between terminal tabs. If you use a jump host, try your regular nested SSH workflow.
 3. Upload and download a small test file in SFTP. Try a same-name transfer and check that **Cancel**, **Replace**, and **Keep Both** behave as you expect.
 

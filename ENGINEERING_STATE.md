@@ -1,6 +1,15 @@
 # OpenLXSSH — 工程状态
 
-更新：2026-12-16（Asia/Shanghai）。本文件记录 `main` 分支当前工程基线、验证结果与已知限制；**2.0.4 及以前的历史阶段工程日志与报告已完整归档于 Git 标签 `v2.0.4`（`ac8b967`）及提交 `084b043`**。
+更新于 2026-12-24（Asia/Shanghai）。本文件记录 `main` 分支当前工程基线、验证结果与已知限制。**2.0.4 及以前的历史阶段工程日志与报告已完整归档于 Git 标签 `v2.0.4`（`ac8b967`）及提交 `084b043`**。
+
+## 2026-12-24　2.6.0 发布验证与 SSH 断线恢复
+
+- `223b54e` 加入原连接短时等待、同标签自动重连和可选远端 tmux 续接。数据库 v7 将已有主机设为普通自动重连，保留保活参数及凭据授权。2.5.x 不能读取 v7 数据库。参见[用户指南](docs/user-guide.md#断线与恢复)和[技术决策](docs/adr/20261224-ssh-recovery.md)。
+- 本机为 macOS 27.3（26C62）和 Apple Silicon。应用使用 Xcode 26.3 与 macOS 26.2 SDK，最低部署目标 26.0。`5552bea` 调整本地静态库构建路径，重新核对锁定源码、编译器和 SDK 哈希，145 个头文件和 7 份许可证及声明与原构建一致。
+- 应用测试 477 项通过，无失败或跳过。12 项重连和手动模式专项各连续 3 次通过。包测试 462 项通过（Core 84、Trust 59、Security 51、Transport 14、Files 254）。Files 另以 Release 和警告视为错误的配置通过，排除依赖外部环境的 `ScopedTrialLiveTests`。独立 C 短写测试在默认工具链下通过 UBSan，在 Command Line Tools 的 Clang 21 下通过 ASan 和 UBSan。Xcode 26.3 自带的 ASan 运行时在该系统上卡在进程初始化，未用它报告通过。
+- 隔离回环 SSH 服务和真实 libssh2 握手下，旧版可复现瞬时错误导致 `-43` / `-7` 和 13 秒暂停读取时的写入超时。新版 23 种场景通过，含临时不可达、短写、主动取消、超时、TCP FIN/RST 和带尾部数据的服务器退出。检查到 23 次原生会话释放成功，桥接层分配清单清空。正常与快速退出等 5 种路径另各重复 12 次通过。
+- 用应用层会话控制器、临时 SQLite 和信任库、合成认证材料以及本地 SSH 服务验证普通重连、tmux 续接、缺少 tmux、拒绝执行和原会话消失。强制重置 TCP 后暂停监听 2.25 秒，首次重连失败，第二次重连在原标签接回同一个 tmux 进程，PID、工作目录和内存变量保持一致。服务端使用隔离 PTY 和 tmux 3.8a，未连接用户 VPN、生产主机、JumpServer 或实际容器。没有在第二台 Mac 上测试升级。
+- 精简 DMG 已只读挂载并验证签名、架构、系统依赖、版本与文件一致性。未包含调试符号、开发者主目录路径、测试服务或本地 tmux。验证记录保存在 `DerivedData/VPNRecoveryQA/` 与 `DerivedData/Publish-2.6.0/`。
 
 ## 2026-12-16　2.5.4 发布验证与 macOS 27.3 窗口适配
 
@@ -50,7 +59,7 @@
 ## 当前目标与交付基线
 
 - **产品定位**：Apple Silicon（arm64）/ macOS 26+ 原生轻量 SSH + SFTP 桌面客户端（Swift 6、SwiftUI + AppKit、静态 `libssh2 + OpenSSL`、SwiftTerm、GRDB/SQLite、现代本机 Keychain v2）。
-- **最新已发布包**为 **2.5.4（build 12）**，标签 `v2.5.4`，`OpenLXSSH-2.5.4-arm64.dmg`（6,392,487 B，SHA-256 `9f41b54e41fa8ac4bf336280f64d84abded938158b80bbec592a1bc61ab3f9ad`）。使用 Developer ID 离线签名，未经 Apple 公证。
+- **最新已发布包**为 **2.6.0（build 13）**，标签 `v2.6.0`，`OpenLXSSH-2.6.0-arm64.dmg`（6,420,539 B，SHA-256 `ee48b7021a5dbdc89d511b21df0ef232f87ddf65c09a8f545dcd8775d9802430`）。使用 Developer ID 离线签名，未经 Apple 公证。
 - **活文档索引**：[需求说明](docs/requirements.md) · [架构说明](docs/architecture.md) · [用户指南](docs/user-guide.md) · [ADR-20261122](docs/adr/20261122-streamline-and-modern-keychain.md)。
 
 ## `main` 分支里程碑（M1–M6，位于 `v2.0.4` 之上）
@@ -84,4 +93,4 @@
 
 ## 下一步
 
-- 在可用的隔离服务器和第二台 Mac 上复核 2.5.4 安装、升级、SSH 认证与 SFTP 传输。
+- 在实际 VPN、允许使用 tmux 的远端主机和第二台 Mac 上复核 2.6.0 的网络切换、容器工作现场与安装升级。

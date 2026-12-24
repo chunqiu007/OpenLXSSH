@@ -4,13 +4,21 @@
 
 OpenLXSSH 是一款为 **Apple Silicon（M 系列芯片）Mac** 打造的轻量原生 **SSH 和 SFTP 客户端**，支持 **macOS 26 及以上版本**。应用使用 SwiftUI 和 AppKit 开发，无需 Electron 运行环境或云端账号。
 
-## 下载 Release 2.5.4
+## 下载 Release 2.6.0
 
-[下载 Apple Silicon DMG](https://github.com/chunqiu007/OpenLXSSH/releases/download/v2.5.4/OpenLXSSH-2.5.4-arm64.dmg) · [发布说明](https://github.com/chunqiu007/OpenLXSSH/releases/tag/v2.5.4)
+[下载 Apple Silicon DMG](https://github.com/chunqiu007/OpenLXSSH/releases/download/v2.6.0/OpenLXSSH-2.6.0-arm64.dmg) · [发布说明](https://github.com/chunqiu007/OpenLXSSH/releases/tag/v2.6.0)
 
-打开 DMG，将 OpenLXSSH 拖到「应用程序」，然后从「应用程序」启动。包内应用版本为 **2.5.4（构建号 12）**，使用 Developer ID 离线签名，未经 Apple 公证。
+打开 DMG，将 OpenLXSSH 拖到「应用程序」，然后从「应用程序」启动。包内应用版本为 **2.6.0（构建号 13）**，使用 Developer ID 离线签名，未经 Apple 公证。
+
+2.6.0 会升级本地主机数据库。需要保留回退能力时，请先退出旧版并备份数据目录。[查看升级说明](docs/user-guide.md#安装升级与卸载)
 
 从 2.0.4 升级时，原先保存的密码和私钥口令不会自动迁移到新版钥匙串存储。需要继续记住密码时，请在「保险箱」编辑主机；私钥口令可在「密钥与凭据」中重新保存。
+
+## VPN 中断后继续工作
+
+短暂断网时，OpenLXSSH 会先尝试保留原 SSH 连接。连接确实失效时，默认在原标签自动重新登录。普通 SSH 会打开新 Shell，请确认当前目录和容器。
+
+想回到原来的目录、容器或前台任务，可在「保险箱 → 编辑主机 → 高级 · 保活与重连」中选择「自动重连并续接 tmux」，保存后新建连接。登录主机需要已安装 tmux 并允许执行命令。详见[断线与恢复](docs/user-guide.md#断线与恢复)。
 
 ## 内存占用
 
@@ -27,7 +35,7 @@ OpenLXSSH 是一款为 **Apple Silicon（M 系列芯片）Mac** 打造的轻量�
 
 ## 帮忙测试
 
-1. 在 M 系列 Mac 上安装并启动 Release 2.5.4。添加一台有权限测试的主机，核对主机指纹，再用平时的认证方式连接。
+1. 在 M 系列 Mac 上安装并启动 Release 2.6.0。添加一台有权限测试的主机，核对主机指纹，再用平时的认证方式连接。
 2. 新建并切换多个终端标签。平时使用跳板机的话，可以试一下手动嵌套 SSH。
 3. 用 SFTP 上传和下载一个小测试文件，再试一次同名传输，检查「取消」「替换」「都保留」是否符合预期。
 
