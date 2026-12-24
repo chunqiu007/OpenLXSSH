@@ -15,6 +15,7 @@ struct NativeShellPumpSteps: Sendable {
     let eof: Step
     let resize: @Sendable (OpaquePointer, Int32, Int32, OpaquePointer) -> Int32
     let sendEOF: Step
+    var takeSocketError: (@Sendable () -> Int32)? = nil
 }
 struct NativeShellPumpSnapshot: Sendable {
     let queuedWrites: Int
@@ -246,9 +247,25 @@ private struct NativeShellControlRequest {
     let continuation: CheckedContinuation<Void, any Error>
 }
 
+/// A writable socket can still report a missing route. Leave both kqueue filters disarmed
+/// until the next attempt, without extending the deadline when a new request arrives.
+private struct ShellPathRetry {
+    let error: Int32
+    let deadline: ContinuousClock.Instant
+    let delay: Duration
+    let nextAttempt: ContinuousClock.Instant
+
+    init(error: Int32, previous: Self?, now: ContinuousClock.Instant, timeout: TimeInterval) {
+        self.error = error
+        deadline = previous?.deadline ?? now + .seconds(timeout)
+        delay = min((previous?.delay ?? .milliseconds(50)) * 2, .seconds(1))
+        nextAttempt = min(deadline, now + delay)
+    }
+}
+
 /// Candidate shell transport, independent of AppKit/SwiftTerm and entirely separate from SFTP.
 /// One private TCP connection, one actual handshake key, one typed primary attempt, at most one
-/// distinct KI method, one session channel + xterm-256color PTY + shell. Never sends startup commands.
+/// distinct KI method, one session channel + xterm-256color PTY. Only explicit tmux mode uses exec.
 /// All native state has one serial queue; bounded async pull is the only output delivery mechanism.
 public final class LibSSH2ShellSession: @unchecked Sendable {
     public static let maximumInputBytes = 256 * 1024
@@ -283,6 +300,7 @@ public final class LibSSH2ShellSession: @unchecked Sendable {
     private var readBuffer: UnsafeMutablePointer<CChar>?
     private var readLength = 0
     private var readProtocolDeadline: ContinuousClock.Instant?
+    private var pathRetry: ShellPathRetry?
     private var eofDelivered = false
     private var inputEOF = false
     private var pumping = false
@@ -475,7 +493,16 @@ public final class LibSSH2ShellSession: @unchecked Sendable {
                         try self.check(rf_shell_open(c, token.native, self.options.operationTimeout), operation: "channel-open")
                         try self.check(rf_shell_request_pty(c, self.options.size.columns, self.options.size.rows,
                             token.native, self.options.operationTimeout), operation: "request-pty")
-                        try self.check(rf_shell_start(c, token.native, self.options.operationTimeout), operation: "shell-start")
+                        if let tmux = self.options.tmux {
+                            try self.check(rf_shell_start_tmux(c, tmux.name, tmux.attachOnly ? 1 : 0,
+                                token.native, self.options.operationTimeout), operation: "tmux-start")
+                        } else {
+                            try self.check(rf_shell_start(c, token.native, self.options.operationTimeout), operation: "shell-start")
+                        }
+                        let ioReadTimeout = Int32(ceil(self.options.shellIOTimeout)) + 2
+                        guard rf_shell_packet_read_timeout(c, ioReadTimeout) == ioReadTimeout else {
+                            throw NativeShellError(.unsupported, operation: "shell-packet-read-timeout")
+                        }
                         try self.checkTokens(token)
                         self.ready = true; self.stages.append(.shellReady)
                         continuation.resume()
@@ -580,7 +607,7 @@ public final class LibSSH2ShellSession: @unchecked Sendable {
                 queue.async {
                     do {
                         try self.requireReady(token)
-                        self.writes.append(NativeShellWriteRequest(data, token: token, timeout: self.options.operationTimeout,
+                        self.writes.append(NativeShellWriteRequest(data, token: token, timeout: self.options.shellIOTimeout,
                                                                   now: self.pumpNow(), continuation: continuation))
                         self.schedulePump()
                     } catch { continuation.resume(throwing: self.convert(error, operation: "write")) }
@@ -627,7 +654,7 @@ public final class LibSSH2ShellSession: @unchecked Sendable {
                     do {
                         try self.requireReady(token)
                         self.control = NativeShellControlRequest(kind: kind, token: token,
-                            deadline: self.pumpNow().advanced(by: .seconds(self.options.operationTimeout)), continuation: continuation)
+                            deadline: self.pumpNow().advanced(by: .seconds(self.options.shellIOTimeout)), continuation: continuation)
                         self.schedulePump()
                     } catch { continuation.resume(throwing: self.convert(error, operation: "control")) }
                 }
@@ -669,6 +696,28 @@ public final class LibSSH2ShellSession: @unchecked Sendable {
         if pendingOutbound == nil, let reader { consider(reader.deadline) }
         return earliest
     }
+    private func timeout(_ operation: String) -> NativeShellError {
+        NativeShellError(.timeout, operation: operation, stages: stages,
+                         socketIssue: pathRetry.map { .systemError($0.error) })
+    }
+    private func waitingForPath(_ c: OpaquePointer) throws -> Bool {
+        guard let retry = pathRetry else { return false }
+        let now = pumpNow()
+        guard now < retry.nextAttempt else { return false }
+        if pendingOutbound == nil, let reader, reader.deadline <= now { finishRead(.wouldBlock) }
+        guard let deadline = earliestDeadline() else { return true }
+        if useEventDrivenPump {
+            try ensureEventDriver(c).arm(read: false, write: false, deadline: min(deadline, retry.nextAttempt), now: now)
+        } else {
+            scheduleScriptedPump()
+        }
+        return true
+    }
+    private func scheduleScriptedPump() {
+        // Only offline tests advance a virtual clock independently of socket readiness.
+        pumping = true
+        queue.asyncAfter(deadline: .now() + .milliseconds(5)) { [weak self] in self?.pump() }
+    }
     private func pump() {
         pumping = false
         guard ready, let c = resources.connection else { return }
@@ -676,16 +725,17 @@ public final class LibSSH2ShellSession: @unchecked Sendable {
             try checkTokens(lifetime)
             for request in writes {
                 try checkTokens(request.token)
-                guard pumpNow() < request.deadline else { throw NativeShellError(.timeout, operation: "write", stages: stages) }
+                guard pumpNow() < request.deadline else { throw timeout("write") }
             }
             if let reader { try checkTokens(reader.token) }
             if let deadline = readProtocolDeadline, pumpNow() >= deadline {
-                throw NativeShellError(.timeout, operation: "read-window-adjust", stages: stages)
+                throw timeout("read-window-adjust")
             }
             if let control {
                 try checkTokens(control.token)
-                guard pumpNow() < control.deadline else { throw NativeShellError(.timeout, operation: "control", stages: stages) }
+                guard pumpNow() < control.deadline else { throw timeout("control") }
             }
+            if try waitingForPath(c) { return }
             var madeProgress = false
             var readReturnedEAGAIN = false
             // A pending transport packet must resume the same API with stable arguments before
@@ -716,13 +766,13 @@ public final class LibSSH2ShellSession: @unchecked Sendable {
                             if outcome.eagain { readReturnedEAGAIN = true }
                         }
                     }
+                    if let retry = pathRetry, retry.nextAttempt > pumpNow() { break }
                 }
             }
             if ready && (!writes.isEmpty || reader != nil || control != nil) {
+                if try waitingForPath(c) { return }
                 if !useEventDrivenPump {
-                    pumping = true
-                    // Offline scripted pump tests advance virtual clocks without real socket I/O.
-                    queue.asyncAfter(deadline: .now() + .milliseconds(5)) { [weak self] in self?.pump() }
+                    scheduleScriptedPump()
                 } else if madeProgress {
                     pumping = true
                     queue.async { self.pump() }
@@ -756,17 +806,34 @@ public final class LibSSH2ShellSession: @unchecked Sendable {
         let events = pumpSteps?.poll(c, lifetime.native) ?? rf_shell_poll(c, lifetime.native); try check(events, operation: "poll")
         return events & Int32(RF_SHELL_POLL_OUTBOUND) != 0
     }
+    /// Only an actual libssh2 continuation may be resumed. A generic socket-send/receive
+    /// failure has already abandoned the packet, even when it carries a similar errno.
+    private func wouldBlock(_ rc: Int32, _ c: OpaquePointer, operation: String, zeroIsBlocked: Bool = false) throws -> Bool {
+        let error = pumpSteps?.takeSocketError?() ?? rf_shell_take_socket_error(c)
+        if rc == Int32(LIBSSH2_ERROR_EAGAIN) || (zeroIsBlocked && rc == 0) {
+            if error > 0 {
+                let now = pumpNow()
+                pathRetry = ShellPathRetry(error: error, previous: pathRetry, now: now, timeout: options.shellIOTimeout)
+                if let retry = pathRetry, now >= retry.deadline { throw timeout(operation) }
+            } else { pathRetry = nil }
+            return true
+        }
+        pathRetry = nil
+        let issue: NativeShellSocketIssue? = error == RF_SHELL_SOCKET_EOF ? .endOfStream : (error > 0 ? .systemError(error) : nil)
+        try check(rc, operation: operation, socketIssue: issue)
+        return false
+    }
     private func pumpWrite(_ c: OpaquePointer) throws -> Bool {
         guard let request = writes.first else { return false }
         guard !inputEOF else { throw NativeShellError(.closed, operation: "input-eof", stages: stages) }
         let rc = pumpSteps?.write(c, request.bytes.stepPointer, request.bytes.stepLength, lifetime.native)
             ?? rf_shell_write_step(c, request.bytes.stepPointer, request.bytes.stepLength, lifetime.native)
-        if rc == Int32(LIBSSH2_ERROR_EAGAIN) || rc == 0 {
+        if try wouldBlock(rc, c, operation: "write", zeroIsBlocked: true) {
             // Preserve exact pointer/length even if EAGAIN was inbound-only (remote window).
             pendingOutbound = try outboundBlocked(c) ? .write : nil
             return false
         }
-        pendingOutbound = nil; try check(rc, operation: "write")
+        pendingOutbound = nil
         guard Int(rc) <= request.bytes.stepLength else { throw NativeShellError(.protocolFailure, operation: "write-count") }
         request.bytes.advance(Int(rc))
         if request.bytes.complete { writes.removeFirst(); request.continuation.resume() }
@@ -782,10 +849,10 @@ public final class LibSSH2ShellSession: @unchecked Sendable {
         if eofDelivered {
             var result = rf_shell_exit()
             let rc = pumpSteps?.exit(c, &result, lifetime.native) ?? rf_shell_exit_step(c, &result, lifetime.native)
-            if rc == Int32(LIBSSH2_ERROR_EAGAIN) {
+            if try wouldBlock(rc, c, operation: "exit-status") {
                 if try outboundBlocked(c) {
                     pendingOutbound = .exit
-                    if readProtocolDeadline == nil { readProtocolDeadline = pumpNow().advanced(by: .seconds(options.operationTimeout)) }
+                    if readProtocolDeadline == nil { readProtocolDeadline = pumpNow().advanced(by: .seconds(options.shellIOTimeout)) }
                     return (false, true)
                 }
                 pendingOutbound = nil; readProtocolDeadline = nil
@@ -793,7 +860,6 @@ public final class LibSSH2ShellSession: @unchecked Sendable {
                 return (false, true)
             }
             pendingOutbound = nil; readProtocolDeadline = nil
-            try check(rc, operation: "exit-status")
             let signal: Data? = withUnsafeBytes(of: &result.signal) { raw in
                 result.signal_length == 0 ? nil : Data(raw.prefix(result.signal_length))
             }
@@ -805,17 +871,17 @@ public final class LibSSH2ShellSession: @unchecked Sendable {
             return (true, false)
         }
         let rc = pumpSteps?.read(c, buffer, readLength, lifetime.native) ?? rf_shell_read_step(c, buffer, readLength, lifetime.native)
-        if rc == Int32(LIBSSH2_ERROR_EAGAIN) {
+        if try wouldBlock(rc, c, operation: "read") {
             if try outboundBlocked(c) {
                 pendingOutbound = .read
-                if readProtocolDeadline == nil { readProtocolDeadline = pumpNow().advanced(by: .seconds(options.operationTimeout)) }
+                if readProtocolDeadline == nil { readProtocolDeadline = pumpNow().advanced(by: .seconds(options.shellIOTimeout)) }
                 return (false, true)
             }
             pendingOutbound = nil; readProtocolDeadline = nil
             if pumpNow() >= request.deadline { finishRead(.wouldBlock); return (true, false) }
             return (false, true)
         }
-        pendingOutbound = nil; readProtocolDeadline = nil; try check(rc, operation: "read")
+        pendingOutbound = nil; readProtocolDeadline = nil
         if rc > 0 {
             finishRead(.bytes(Data(bytes: buffer, count: Int(rc)))); return (true, false)
         }
@@ -833,8 +899,8 @@ public final class LibSSH2ShellSession: @unchecked Sendable {
                 ?? rf_shell_resize_step(c, size.columns, size.rows, lifetime.native)
         case .eof: rc = pumpSteps?.sendEOF(c, lifetime.native) ?? rf_shell_send_eof_step(c, lifetime.native)
         }
-        if rc == Int32(LIBSSH2_ERROR_EAGAIN) { pendingOutbound = .control; return false }
-        pendingOutbound = nil; try check(rc, operation: "control")
+        if try wouldBlock(rc, c, operation: "control") { pendingOutbound = .control; return false }
+        pendingOutbound = nil
         if case .eof = request.kind { inputEOF = true }
         control = nil; request.continuation.resume()
         return true
@@ -846,7 +912,7 @@ public final class LibSSH2ShellSession: @unchecked Sendable {
         }
     }
     private func checkTokens(_ token: CancellationToken) throws { try lifetime.check(); try token.check() }
-    private func check(_ code: Int32, operation: String) throws {
+    private func check(_ code: Int32, operation: String, socketIssue: NativeShellSocketIssue? = nil) throws {
         guard code < 0 else { return }
         let kind: NativeShellError.Kind
         switch code {
@@ -859,7 +925,7 @@ public final class LibSSH2ShellSession: @unchecked Sendable {
              Int32(LIBSSH2_ERROR_KEYFILE_AUTH_FAILED), Int32(LIBSSH2_ERROR_PASSWORD_EXPIRED): kind = .authentication
         default: kind = .transport
         }
-        throw NativeShellError(kind, operation: operation, code: code, stages: stages)
+        throw NativeShellError(kind, operation: operation, code: code, stages: stages, socketIssue: socketIssue)
     }
     /// Snapshot-only enrichment after close: reads no native state and never retains the session
     /// through the returned error. Also used by offline Bool-bridge regression tests.
@@ -867,7 +933,8 @@ public final class LibSSH2ShellSession: @unchecked Sendable {
         let typed = Self.convert(error, operation: operation, stages: [])
         return NativeShellError(typed.kind, operation: typed.operation, code: typed.code,
             stages: typed.authenticationStages, pendingInteractionTasks: interactionTasks.snapshot.pendingTasks,
-            changedHostKey: typed.changedHostKey ?? trustAttempt.changedHostKey, interactionDrain: interactionDrain)
+            changedHostKey: typed.changedHostKey ?? trustAttempt.changedHostKey, interactionDrain: interactionDrain,
+            socketIssue: typed.socketIssue)
     }
     private static func convert(_ error: any Error, operation: String,
                                 stages: [NativeShellAuthenticationStage]) -> NativeShellError {
@@ -875,7 +942,7 @@ public final class LibSSH2ShellSession: @unchecked Sendable {
             return NativeShellError(typed.kind, operation: typed.operation, code: typed.code,
                 stages: typed.authenticationStages.isEmpty ? stages : typed.authenticationStages,
                 pendingInteractionTasks: typed.pendingInteractionTasks, changedHostKey: typed.changedHostKey,
-                interactionDrain: typed.interactionDrain)
+                interactionDrain: typed.interactionDrain, socketIssue: typed.socketIssue)
         }
         if let typed = error as? FileServiceError {
             let kind: NativeShellError.Kind
@@ -898,7 +965,7 @@ public final class LibSSH2ShellSession: @unchecked Sendable {
         return NativeShellError(typed.kind, operation: typed.operation, code: typed.code,
             stages: typed.authenticationStages, pendingInteractionTasks: interactionTasks.snapshot.pendingTasks,
             changedHostKey: typed.changedHostKey ?? trustAttempt.changedHostKey,
-            interactionDrain: typed.interactionDrain ?? interactionDrain)
+            interactionDrain: typed.interactionDrain ?? interactionDrain, socketIssue: typed.socketIssue)
     }
     private func disposeNative() {
         eventDriver?.teardown()
@@ -908,7 +975,7 @@ public final class LibSSH2ShellSession: @unchecked Sendable {
     private func fail(_ error: NativeShellError) {
         lifetime.cancel()
         activeLock.withLock { activeSetupToken?.cancel() }
-        ready = false; admission.close(); pendingOutbound = nil; readProtocolDeadline = nil
+        ready = false; admission.close(); pendingOutbound = nil; readProtocolDeadline = nil; pathRetry = nil
         interactionTasks.revoke(); interactionTasks.seal(); disposeNative()
         let failure = convert(error, operation: error.operation)
         if terminalError == nil { terminalError = failure }

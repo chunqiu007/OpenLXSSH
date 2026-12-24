@@ -227,6 +227,9 @@ import OpenLXSSHTrust
         changed = original; changed.savePasswordAuthorized = true; XCTAssertNotEqual(changed.connectionIdentity, original.connectionIdentity)
         changed = original; changed.keepaliveInterval = 9; XCTAssertNotEqual(changed.connectionIdentity, original.connectionIdentity)
         changed = original; changed.keepaliveCountMax = 1; XCTAssertNotEqual(changed.connectionIdentity, original.connectionIdentity)
+        changed = original; changed.sshRecovery = .tmux
+        XCTAssertNotEqual(changed.sshSessionIdentity, original.sshSessionIdentity)
+        XCTAssertFalse(changed.matchesSSHSession(of: original)); XCTAssertTrue(changed.matchesConnection(of: original))
     }
 
     func testReuseNewMostRecentAndDisconnectedNeverAutoReconnect() async throws {
@@ -1354,7 +1357,7 @@ private let entryRoutingSyntheticKeyPath = "/private/entry-routing-contract/key-
     var lastConfiguration: SSHSessionConfiguration?
     init(id: UUID) { self.id = id }
     func set(_ next: SSHSessionState) { state = next; onState?(token, next) }
-    func connect(_ configuration: SSHSessionConfiguration, primary: SessionPrimaryAuthorization) throws -> SessionToken {
+    func connect(_ configuration: SSHSessionConfiguration, primary: SessionPrimaryAuthorization, automaticReconnect: Bool = false) throws -> SessionToken {
         primaryAuthorization = primary; typedConnectCount += 1
         return beginConnection(configuration)
     }

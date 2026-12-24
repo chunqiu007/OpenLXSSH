@@ -287,9 +287,18 @@ struct VaultHostEditor: View {
     private var keepaliveSection: some View {
         DisclosureGroup(isExpanded: $advanced) {
             VStack(alignment: .leading, spacing: 10) {
+                Picker("SSH 断线后", selection: draftInput.configuration.sshRecovery) {
+                    ForEach(SSHRecoveryMode.allCases, id: \.self) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .accessibilityIdentifier("host.sshRecovery")
+                Text(draft.configuration.sshRecovery.explanation)
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Divider()
                 HStack(spacing: 6) {
                     Text("快速预设").font(.caption).foregroundStyle(.secondary)
-                    ForEach([("高稳 15 秒", "15", "3"), ("标准 30 秒", "30", "3"), ("省电 60 秒", "60", "3"), ("关闭", "0", "3")], id: \.0) { label, iv, cnt in
+                    ForEach([("快速检测 15 秒", "15", "3"), ("标准 30 秒", "30", "3"), ("省电 60 秒", "60", "3"), ("关闭", "0", "3")], id: \.0) { label, iv, cnt in
                         let active = draftInput.interval.wrappedValue == iv && draftInput.count.wrappedValue == cnt
                         Button(label) {
                             draftInput.interval.wrappedValue = iv
@@ -306,9 +315,10 @@ struct VaultHostEditor: View {
             }.padding(.top, 10)
         } label: {
             HStack(spacing: 8) {
-                Text("高级 · 长连接保活")
+                Text("高级 · 保活与重连")
                 Spacer()
-                Text(keepaliveSummary).font(.caption).foregroundStyle(.secondary)
+                Text(draft.configuration.sshRecovery.displayName + " · " + keepaliveSummary)
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
         .padding(.horizontal, 16).padding(.vertical, 12)

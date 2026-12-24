@@ -206,6 +206,18 @@ final class IOPerformanceTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(getsockopt(ownedFD, IPPROTO_TCP, TCP_NODELAY, &nodelay, &optLen), 0)
         XCTAssertNotEqual(nodelay, 0, "TCP_NODELAY must be enabled on adopted TCP sockets")
 
+        for error in [ENETDOWN, ENETUNREACH, EHOSTDOWN, EHOSTUNREACH, EADDRNOTAVAIL, ENOBUFS, EINTR] {
+            XCTAssertEqual(rf_tcp_can_retry_shell_error(ownedFD, error), 1)
+            XCTAssertEqual(rf_tcp_can_retry_shell_error(listener, error), 0)
+        }
+        for error in [0, EAGAIN, EPIPE, ECONNRESET, ENETRESET, ECONNABORTED, ETIMEDOUT, ENOTCONN, EACCES, EBADF] {
+            XCTAssertEqual(rf_tcp_can_retry_shell_error(ownedFD, error), 0)
+        }
+        XCTAssertEqual(shutdown(accepted, SHUT_WR), 0)
+        var closed = pollfd(fd: ownedFD, events: Int16(POLLIN), revents: 0)
+        XCTAssertEqual(poll(&closed, 1, 1000), 1)
+        XCTAssertEqual(rf_tcp_can_retry_shell_error(ownedFD, EHOSTUNREACH), 0, "A received FIN must not be masked")
+
         // Exercise O(1) doubly-linked allocation tracking across many allocations and reclaim on close.
         let allocCount = 2000
         var responses = [LIBSSH2_USERAUTH_KBDINT_RESPONSE](repeating: LIBSSH2_USERAUTH_KBDINT_RESPONSE(), count: allocCount)
@@ -220,6 +232,39 @@ final class IOPerformanceTests: XCTestCase, @unchecked Sendable {
         rf_connection_close(conn)
         XCTAssertEqual(rf_connection_socket(conn), -1, "Closed connection must return -1 from rf_connection_socket")
         rf_connection_destroy(conn)
+    }
+
+    func testTemporaryRouteFailureBacksOffEvenOnWritableFDAndCancellationIsImmediate() async throws {
+        for cancel in [false, true] {
+            var pair: [Int32] = [-1, -1]
+            XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair), 0)
+            defer { pair.forEach { Darwin.close($0) } }
+            let calls = LockedCounter()
+            let steps = NativeShellPumpSteps(now: { .now }, poll: { _, _ in Int32(RF_SHELL_POLL_OUTBOUND) },
+                write: { _, _, length, _ in calls.increment() <= 2 ? Int32(LIBSSH2_ERROR_EAGAIN) : Int32(length) },
+                read: { _, _, _, _ in Int32(RF_INVALID) }, exit: { _, _, _ in Int32(RF_INVALID) },
+                eof: { _, _ in 0 }, resize: { _, _, _, _ in 0 }, sendEOF: { _, _ in 0 },
+                takeSocketError: { calls.value <= 2 ? ENETUNREACH : 0 })
+            let options = try NativeShellOptions(size: NativeShellSize(columns: 80, rows: 24), operationTimeout: 0.02, shellIOTimeout: 2)
+            let session = try LibSSH2ShellSession(offlineEventDrivenPumpSocket: pair[0], options: options, steps: steps)
+            let token = CancellationToken(), start = ContinuousClock.now
+            let task = Task { try await session.write(Data([1, 2, 3]), token: token) }
+            while calls.value == 0, start.duration(to: .now) < .seconds(1) { try await Task.sleep(for: .milliseconds(1)) }
+            if cancel {
+                let cancelledAt = ContinuousClock.now
+                token.cancel()
+                do { try await task.value; XCTFail("Expected cancellation") }
+                catch let error as NativeShellError { XCTAssertEqual(error.kind, .cancelled) }
+                XCTAssertLessThan(cancelledAt.duration(to: .now), .milliseconds(90))
+                XCTAssertEqual(calls.value, 1)
+            } else {
+                try await task.value
+                XCTAssertGreaterThanOrEqual(start.duration(to: .now), .milliseconds(290))
+                XCTAssertEqual(calls.value, 3)
+            }
+            await session.close()
+            XCTAssertEqual(session.pendingInputBytes, 0)
+        }
     }
 
     func testEventDrivenShellZeroIdlePollingImmediateWakeupAndZeroFDLeak() async throws {

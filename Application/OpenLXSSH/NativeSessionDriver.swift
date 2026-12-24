@@ -463,7 +463,7 @@ private final class NativeTrustEventRecord: @unchecked Sendable {
         let keyMatches = key.map { expected in
             metadata.keys.contains { $0.authenticationIdentity == expected.authenticationIdentity }
         } ?? true
-        guard active, metadata.hosts.contains(where: { $0.matchesConnection(of: host) }), keyMatches else {
+        guard active, metadata.hosts.contains(where: { $0.matchesSSHSession(of: host) }), keyMatches else {
             throw SecurityUIFailure.notAuthorized
         }
         return metadata
@@ -583,6 +583,7 @@ private final class NativeTrustEventRecord: @unchecked Sendable {
         !tabClosed && run == nil && cleanup == nil && (retiredTicket == nil || retiredTicket?.snapshot.drained == true) && state != .closed
     }
     private var tabClosed = false
+    private var hasPresentedShell = false
     private var run: Run?
     private var cleanup: Task<Void, Never>?
     private var lastCloseCompleted = true
@@ -607,6 +608,7 @@ private final class NativeTrustEventRecord: @unchecked Sendable {
         let challenges: NativeSessionChallenges
         var active = true
         var connectionEstablished = false
+        var receivedEOF = false
         var connectedAt: ContinuousClock.Instant?
         var appliedKeepalive: NativeTCPKeepaliveSnapshot?
         var transport: (any NativeSessionTransport)?
@@ -683,7 +685,8 @@ private final class NativeTrustEventRecord: @unchecked Sendable {
         )
     }
 
-    func connect(_ configuration: SSHSessionConfiguration, primary: SessionPrimaryAuthorization) throws -> SessionToken {
+    func connect(_ configuration: SSHSessionConfiguration, primary: SessionPrimaryAuthorization,
+                 automaticReconnect: Bool = false) throws -> SessionToken {
         if let retiredTicket, retiredTicket.snapshot.drained {
             retirementFinished(retiredTicket)
         }
@@ -693,7 +696,9 @@ private final class NativeTrustEventRecord: @unchecked Sendable {
             operationTimeout: 10,
             interactionTimeout: 120,
             authenticationTimeout: 300,
-            keepalive: Self.makeKeepalivePolicy(configuration)
+            keepalive: Self.makeKeepalivePolicy(configuration),
+            shellIOTimeout: 60,
+            tmux: host.sshRecovery == .tmux ? NativeTmuxSession(tabID: sessionID, attachOnly: automaticReconnect) : nil
         )
         if reservation == nil {
             reservation = try retirementRegistry.reserve()
@@ -788,6 +793,8 @@ private final class NativeTrustEventRecord: @unchecked Sendable {
                 run.appliedKeepalive = transport.transportKeepalive
                 lastAppliedKeepalive = run.appliedKeepalive
                 run.primary.discardAuthorization()
+                if hasPresentedShell { terminal.prepareForNewShell() }
+                hasPresentedShell = true
                 setState(.connected, run: run)
                 terminal.inputEnabled = true
                 resize(columns: terminal.columns, rows: terminal.rows)
@@ -825,7 +832,7 @@ private final class NativeTrustEventRecord: @unchecked Sendable {
 
     private func presentChanged(_ change: ChangedHostKey, run: Run, host: HostConfiguration, identity: HostIdentity) {
         guard self.run === run, token == run.token, run.active, !tabClosed,
-              self.host.matchesConnection(of: host), change.host == identity else { return }
+              self.host.matchesSSHSession(of: host), change.host == identity else { return }
         guard run.changedPrompt == nil else { return } // Callback/error share one immutable prompt.
         let prompt = SessionTrustPrompt(
             token: run.token,
@@ -866,8 +873,14 @@ private final class NativeTrustEventRecord: @unchecked Sendable {
                     case .wouldBlock:
                         break
                     case .eof:
+                        run.receivedEOF = true
                         self.terminal.inputEnabled = false
                     case .exit(let exit):
+                        if self.host.sshRecovery == .tmux && exit.reportedStatus != 0 {
+                            self.failureDetail = SessionFailureDetail(category: .tmuxEnded, operation: "tmux-exit",
+                                code: Int64(exit.reportedStatus), stages: [], closeOrigin: .remoteExit,
+                                connectedSeconds: Self.connectedSeconds(run), tcpKeepalive: run.appliedKeepalive)
+                        }
                         self.finish(run, state: .disconnected(exit.reportedStatus), origin: .remoteExit)
                         return
                     }
@@ -884,7 +897,7 @@ private final class NativeTrustEventRecord: @unchecked Sendable {
 
     /// Synchronous, before Data construction or Task creation. Aggregate <=256KiB/128 items.
     @discardableResult func admitInput(_ bytes: ArraySlice<UInt8>) -> Bool {
-        guard let run, isCurrent(run), state == .connected, let transport = run.transport,
+        guard let run, isCurrent(run), !run.receivedEOF, state == .connected, let transport = run.transport,
               !bytes.isEmpty, bytes.count <= 256 * 1024 - run.pendingInputBytes, run.writes.count < 128 else { return false }
         let id = UUID()
         let count = bytes.count
@@ -898,7 +911,7 @@ private final class NativeTrustEventRecord: @unchecked Sendable {
                 if run.writes.isEmpty { run.lastWrite = nil }
             }
             await previous?.value // Preserve exact user input order, including queued pastes.
-            guard run.active, !Task.isCancelled else { return }
+            guard run.active, !run.receivedEOF, !Task.isCancelled else { return }
             do {
                 try await transport.write(data, token: run.cancellation)
             } catch {
@@ -913,13 +926,13 @@ private final class NativeTrustEventRecord: @unchecked Sendable {
     }
 
     func resize(columns: Int, rows: Int) {
-        guard let size = try? NativeShellSize(columns: columns, rows: rows), let run, isCurrent(run) else { return }
+        guard let size = try? NativeShellSize(columns: columns, rows: rows), let run, isCurrent(run), !run.receivedEOF else { return }
         run.latestSize = size
         guard run.resize == nil, let transport = run.transport else { return }
         run.resize = Task { [weak self, run] in
             defer { run.resize = nil }
             do {
-                while run.active, !Task.isCancelled, let size = run.latestSize {
+                while run.active, !run.receivedEOF, !Task.isCancelled, let size = run.latestSize {
                     run.latestSize = nil
                     try await transport.resize(size, token: run.cancellation)
                 }
@@ -1028,6 +1041,9 @@ private final class NativeTrustEventRecord: @unchecked Sendable {
             guard let self else { return }
             _ = await settle(until: ContinuousClock.now + .seconds(2))
             cleanup = nil
+            // A recoverable failure must be observable after the old owner and its
+            // cleanup have both gone. Retired runs publish again on actual drain.
+            if canReconnect, case .failed = state { onState?(token, state) }
         }
     }
 
@@ -1154,6 +1170,7 @@ private final class NativeTrustEventRecord: @unchecked Sendable {
         } else {
             closeDisposition = result
             state = run.finalState
+            if case .failed = state, result == .closed, cleanup != nil { return }
             onState?(run.token, state)
         }
     }
@@ -1265,7 +1282,9 @@ private final class NativeTrustEventRecord: @unchecked Sendable {
                 } else {
                     category = wasConnected ? .connectionLost : .networkTimeout
                 }
-            case .transport: category = wasConnected ? .connectionLost : .networkUnavailable
+            case .transport:
+                if native.operation == "tmux-start" { category = .tmuxEnded }
+                else { category = wasConnected ? .connectionLost : .networkUnavailable }
             default: category = .unknown
             }
         } else if let file = error as? FileServiceError {
@@ -1292,6 +1311,12 @@ private final class NativeTrustEventRecord: @unchecked Sendable {
             stages = []
             category = .unknown
         }
+        let socketInterruption = (error as? NativeShellError)?.isSocketInterruption ?? (error is FileServiceError)
+        let mayRecover = !run.receivedEOF && (
+            (run.connectionEstablished && category == .connectionLost && socketInterruption) ||
+            (origin == .setupFailure && (category == .networkTimeout || category == .networkUnavailable) &&
+                (["dns", "dns-no-address", "connect", "connect-poll", "connect-status"].contains(operation) ||
+                    (operation == "handshake" && socketInterruption))))
         failureDetail = SessionFailureDetail(
             category: category,
             operation: operation,
@@ -1299,7 +1324,9 @@ private final class NativeTrustEventRecord: @unchecked Sendable {
             stages: stages,
             closeOrigin: origin,
             connectedSeconds: Self.connectedSeconds(run),
-            tcpKeepalive: run.appliedKeepalive
+            tcpKeepalive: run.appliedKeepalive,
+            socketIssue: (error as? NativeShellError)?.socketIssue,
+            mayRecover: mayRecover
         )
         switch category {
         case .trustRejected: return .failed(.trustRejected)
@@ -1316,7 +1343,7 @@ private final class NativeTrustEventRecord: @unchecked Sendable {
             "handshake", "host-key", "handshake-host-key", "host-key-changed", "auth-methods", "primary-authentication", "primary-method-unavailable",
             "primary-before-trust", "primary-already-requested", "primary-method-mismatch", "none-authentication", "primary-provider-deadline",
             "interaction-deadline", "authentication-deadline", "keyboard-authentication", "authentication", "channel-open", "request-pty", "shell-start",
-            "packet-read-timeout", "shell-packet-read-timeout", "tcp-keepalive-policy", "tcp-keepalive-configure",
+            "packet-read-timeout", "shell-packet-read-timeout", "tcp-keepalive-policy", "tcp-keepalive-configure", "tmux-start",
             "liveness-packet-read-timeout", "ssh-round-trip", "ssh-probe-cleanup", "ssh-probe", "ssh-probe-result",
             "poll", "read-window-adjust", "eof", "input-eof", "remote-exit",
             "write", "read", "control", "io", "establish", "exit-status", "cancel", "close", "interaction-drain"

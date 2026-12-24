@@ -195,7 +195,7 @@ private struct SessionSplitPaneView: View {
         switch tab.state {
         case .connected: DesktopStyle.statusGreen
         case .awaitingTrust, .authenticating, .preparing, .connectionPending: DesktopStyle.statusAmber
-        case .failed: DesktopStyle.statusRed
+        case .failed: tab.waitingToReconnect ? DesktopStyle.statusAmber : DesktopStyle.statusRed
         case .idle, .disconnected, .closing, .closed: .secondary
         }
     }
@@ -362,7 +362,7 @@ private struct SessionDetailView: View {
             if tab.state != .connected {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 10) {
-                        if tab.state == .preparing || tab.state == .connectionPending {
+                        if tab.waitingToReconnect || tab.state == .preparing || tab.state == .connectionPending {
                             ProgressView().controlSize(.small)
                         } else {
                             Circle()
@@ -370,9 +370,15 @@ private struct SessionDetailView: View {
                                 .frame(width: 8, height: 8)
                         }
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(tab.status)
+                            if tab.waitingToReconnect {
+                                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                                    Text(tab.status).monospacedDigit()
+                                }
                                 .font(.system(size: 12, weight: .medium))
-                                .lineLimit(1)
+                                .lineLimit(2)
+                            } else {
+                                Text(tab.status).font(.system(size: 12, weight: .medium)).lineLimit(1)
+                            }
                             if let endpoint = tab.host?.vaultEndpoint {
                                 Text(verbatim: endpoint)
                                     .font(.system(size: 11, design: .monospaced))
@@ -388,15 +394,17 @@ private struct SessionDetailView: View {
                             NativeButton(title: "继续认证…", id: "terminal.authenticate") { controller.present(.authentication(prompt), tabID: tab.id) }.fixedSize()
                         }
                         if tab.canReconnect {
-                            Button("手动重连") { controller.performTerminalAction(.reconnect, tabID: tab.id) }
+                            Button(tab.waitingToReconnect ? "立即重连" : "手动重连") { controller.reconnect(tab.id) }
                                 .buttonStyle(.borderedProminent)
                                 .controlSize(.small)
-                            Button("查看配置") { controller.showConfiguration(tabID: tab.id) }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
+                            if !tab.waitingToReconnect {
+                                Button("查看配置") { controller.showConfiguration(tabID: tab.id) }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                            }
                         }
                         if tab.isReusable {
-                            Button("取消连接") { controller.disconnect(tab.id) }
+                            Button(tab.recovery == nil ? "取消连接" : "停止重连") { controller.disconnect(tab.id) }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                         }
@@ -457,7 +465,22 @@ private struct SessionDetailView: View {
                     Rectangle().fill(DesktopStyle.border).frame(height: 1)
                 }
             }
-            if tab.issue != nil {
+            if tab.state == .connected && tab.newShellAfterReconnect {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.clockwise.circle.fill").foregroundStyle(.yellow)
+                    Text("SSH 已自动重连。当前是新 Shell，请确认工作目录和容器。")
+                        .font(.callout).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Button {
+                        tab.newShellAfterReconnect = false
+                        tab.focusTerminal()
+                    } label: { Image(systemName: "xmark") }
+                    .buttonStyle(.borderless).accessibilityLabel("关闭重连提示")
+                }
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(DesktopStyle.terminalChrome)
+            }
+            if tab.issue != nil && !tab.waitingToReconnect {
                 VStack(alignment: .leading, spacing: 6) {
                     IssueView(issue: tab.issue) { tab.issue = nil }
                     if let detail = tab.driver?.failureDetail {
@@ -845,7 +868,8 @@ struct AuthenticationChallengeView: View {
     var dismiss: () -> Void
     init(tab: SessionTab, controller: SessionController, prompt: SessionAuthenticationPrompt, dismiss: @escaping () -> Void) {
         self.tab = tab; self.controller = controller; self.prompt = prompt; self.dismiss = dismiss
-        let parentHeight = (NSApp.keyWindow?.sheetParent ?? NSApp.keyWindow ?? NSApp.mainWindow)?.contentView?.bounds.height ?? 720
+        let app = NSApplication.shared
+        let parentHeight = (app.keyWindow?.sheetParent ?? app.keyWindow ?? app.mainWindow)?.contentView?.bounds.height ?? 720
         let expanded: Bool
         if case .keyboard(_, _, let fields) = prompt.payload { expanded = fields.count > 2 } else { expanded = false }
         _presentationHeight = State(initialValue: expanded ? min(680, max(420, parentHeight - 60)) : 320)

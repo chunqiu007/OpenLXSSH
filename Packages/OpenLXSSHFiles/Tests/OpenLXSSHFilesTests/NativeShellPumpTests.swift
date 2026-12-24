@@ -21,6 +21,7 @@ private final class PumpCompletions: @unchecked Sendable {
 private enum PumpCall: String, Sendable { case write, read, exit, eof, resize, sendEOF, poll }
 private enum PumpAnswer: Sendable {
     case code(Int32, directions: Int32 = 0), writeAll, bytes(Data), exit(Int32)
+    case pathError(Int32, directions: Int32)
     static func again(_ directions: Int32) -> Self { .code(Int32(LIBSSH2_ERROR_EAGAIN), directions: directions) }
 }
 private struct PumpEvent: Sendable {
@@ -41,6 +42,7 @@ private final class PumpScript: @unchecked Sendable {
     private var events: [PumpEvent] = []
     private var errors: [String] = []
     private var pollDirections: Int32?
+    private var socketError: Int32 = 0
     private var owner: UInt?
     private var token: UInt?
     func install(_ call: PumpCall, _ answers: [PumpAnswer] = [], repeating: PumpAnswer? = nil) {
@@ -78,6 +80,9 @@ private final class PumpScript: @unchecked Sendable {
                 if call != .poll && (value == Int32(LIBSSH2_ERROR_EAGAIN) || (call == .write && value == 0)) && call != .resize && call != .sendEOF {
                     pollDirections = directions
                 }
+            case .pathError(let error, let directions):
+                code = Int32(LIBSSH2_ERROR_EAGAIN); socketError = error
+                if call != .resize && call != .sendEOF { pollDirections = directions }
             case .writeAll: code = Int32(length)
             case .bytes(let data): code = Int32(data.count); if data.count > length { errors.append("read-script-overflow") }
             case .exit: code = 0
@@ -105,7 +110,8 @@ private final class PumpScript: @unchecked Sendable {
                 return code
             }, eof: { self.invoke(.eof, connection: $0, cancellation: $1).0 },
             resize: { self.invoke(.resize, connection: $0, cancellation: $3, columns: $1, rows: $2).0 },
-            sendEOF: { self.invoke(.sendEOF, connection: $0, cancellation: $1).0 })
+            sendEOF: { self.invoke(.sendEOF, connection: $0, cancellation: $1).0 },
+            takeSocketError: { self.lock.withLock { defer { self.socketError = 0 }; return self.socketError } })
     }
 }
 private final class PumpFixture: @unchecked Sendable {
@@ -270,6 +276,66 @@ final class NativeShellPumpTests: XCTestCase, @unchecked Sendable {
             let failure = await timed.session.pumpSnapshot(); XCTAssertEqual(failure.failure?.operation, "control")
             XCTAssertTrue(timed.done.exactlyOnce)
         }
+    }
+    func testPartialWriteAndResizeSurviveTemporaryPathFailureWithoutReplayingBytes() async throws {
+        let script = PumpScript()
+        script.install(.write, [.code(3), .pathError(ENETDOWN, directions: outbound),
+                                .pathError(EHOSTUNREACH, directions: outbound), .writeAll])
+        script.install(.resize, [.pathError(EADDRNOTAVAIL, directions: outbound), .code(0)])
+        let fixture = try fixture(script, timeout: 60)
+        let bytes = Data("single delivery".utf8), write = fixture.write(bytes)
+        try await wait { script.count(.write) == 2 }
+        let resize = fixture.control()
+        try await wait { await fixture.session.pumpSnapshot().hasControl }
+        XCTAssertEqual(script.count(.resize), 0)
+        fixture.clock.set(12)
+        try await wait { script.count(.write) == 3 }
+        XCTAssertEqual(script.count(.resize), 0)
+        fixture.clock.set(13)
+        try await wait { script.count(.resize) == 1 }
+        fixture.clock.set(14)
+        try await wait { fixture.done.total == 2 }
+        try await write.value; try await resize.value
+        let writes = script.trace.filter { $0.call == .write }
+        XCTAssertEqual(writes.count, 4)
+        XCTAssertTrue(writes.dropFirst().allSatisfy { $0.pointer == writes[0].pointer + 3 && $0.length == bytes.count - 3 })
+        XCTAssertEqual(script.written, bytes); XCTAssertTrue(fixture.done.exactlyOnce)
+    }
+    func testRepeatedPathErrorsRespectOneDeadlineAcrossShortReads() async throws {
+        let script = PumpScript()
+        script.install(.read, repeating: .pathError(ENETUNREACH, directions: inbound))
+        let f = try fixture(script, timeout: 60)
+        let first = f.read(wait: 0.05, id: "short")
+        try await wait { script.count(.read) == 1 }
+        f.clock.set(0.06)
+        let short = try await first.value
+        XCTAssertEqual(short, .wouldBlock)
+        let next = f.read(wait: 120, id: "long")
+        try await wait { await f.session.pumpSnapshot().hasReader }
+        f.clock.set(59.5)
+        try await wait { script.count(.read) == 2 }
+        f.clock.set(60)
+        try await wait { f.done.total == 2 }
+        await failed(next, kind: .timeout)
+        let snapshot = await f.session.pumpSnapshot()
+        XCTAssertEqual(snapshot.failure?.socketIssue, .systemError(ENETUNREACH))
+        XCTAssertEqual(snapshot.nativeDisposals, 1)
+    }
+    func testReadWindowAdjustmentWaitsForRouteThenResumesBeforeWrite() async throws {
+        let script = PumpScript()
+        script.install(.read, [.pathError(ENETDOWN, directions: outbound), .bytes(Data([7]))])
+        script.install(.write, [.writeAll])
+        let f = try fixture(script, timeout: 60)
+        let read = f.read(wait: 0.02)
+        try await wait { await f.session.pumpSnapshot().pendingOutbound }
+        let write = f.write(Data([8]))
+        try await wait { await f.session.pumpSnapshot().queuedWrites == 1 }
+        f.clock.set(15)
+        try await wait { f.done.total == 2 }
+        let received = try await read.value
+        XCTAssertEqual(received, .bytes(Data([7])))
+        try await write.value
+        XCTAssertEqual(script.trace.filter { $0.call != .poll }.map(\.call), [.read, .read, .write])
     }
     func testQuietReadsBeyondFormerProbeAndOperationWindowsDoNotFail() async throws {
         for policy in [nil, try NativeTCPKeepalivePolicy(interval: 30, failedProbes: 3)] {

@@ -29,7 +29,10 @@ final class NativeShellTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(try NativeShellSize(columns: 65535, rows: 1).columns, 65535)
         for timeout in [0, -1, .infinity, .nan, 301] {
             XCTAssertThrowsError(try NativeShellOptions(size: NativeShellSize(columns: 80, rows: 24), operationTimeout: timeout))
+            XCTAssertThrowsError(try NativeShellOptions(size: NativeShellSize(columns: 80, rows: 24), shellIOTimeout: timeout))
         }
+        XCTAssertEqual(try options(1).shellIOTimeout, 1)
+        XCTAssertNil(try options().tmux)
         XCTAssertThrowsError(try LibSSH2ShellSession(connectedSocket: -1, options: options()))
     }
     func testTypedPrimaryRequiredAndSecretBounds() throws {
@@ -103,6 +106,18 @@ final class NativeShellTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(rf_shell_open(c, token.native, 0.1), Int32(RF_UNTRUSTED))
         XCTAssertEqual(rf_shell_request_pty(c, 80, 24, token.native, 0.1), Int32(RF_UNTRUSTED))
         XCTAssertEqual(rf_shell_start(c, token.native, 0.1), Int32(RF_UNTRUSTED))
+        let tabID = try XCTUnwrap(UUID(uuidString: "A6778C34-2D07-45E6-A402-B96AD9423D65"))
+        let name = NativeTmuxSession(tabID: tabID, attachOnly: false).name
+        XCTAssertEqual(name, "openlxssh-a6778c342d0745e6a402b96ad9423d65")
+        XCTAssertEqual(name, NativeTmuxSession(tabID: tabID, attachOnly: true).name)
+        for attach: Int32 in [0, 1] {
+            XCTAssertEqual(rf_shell_start_tmux(c, name, attach, token.native, 0.1), Int32(RF_UNTRUSTED))
+            for invalid in ["", "openlxssh-", String(name.dropLast()), name + "a", name + "'", "other-" + name,
+                            String(name.dropLast()) + ";", String(name.dropLast()) + "\n"] {
+                XCTAssertEqual(rf_shell_start_tmux(c, invalid, attach, token.native, 0.1), Int32(RF_INVALID))
+            }
+        }
+        XCTAssertEqual(rf_shell_start_tmux(c, name, 2, token.native, 0.1), Int32(RF_INVALID))
         XCTAssertEqual(rf_shell_poll(c, token.native), Int32(RF_UNTRUSTED))
         var bytes = [CChar](repeating: 0, count: 64); var len = 0
         XCTAssertEqual(rf_auth_methods(c, "fixture", 7, &bytes, bytes.count, &len, token.native, 0.1), Int32(RF_UNTRUSTED))

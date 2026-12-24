@@ -20,6 +20,11 @@ public enum AuthenticationKind: String, Codable, Sendable, DatabaseValueConverti
     var usesKey: Bool { self == .privateKey || self == .privateKeyWithMFA }
 }
 
+/// Only tmux permits a remote startup command. No command text or session state is stored.
+public enum SSHRecoveryMode: String, Codable, CaseIterable, Sendable, DatabaseValueConvertible {
+    case manual, automatic, tmux
+}
+
 /// Metadata only. No API in this package accepts a password or a key's contents.
 public struct HostConfiguration: Codable, Equatable, Sendable, Identifiable, FetchableRecord, PersistableRecord {
     public static let databaseTableName = "hosts"
@@ -39,13 +44,15 @@ public struct HostConfiguration: Codable, Equatable, Sendable, Identifiable, Fet
     /// Zero disables keepalive. These are OpenSSH-style interval/count values, not reconnect policy.
     public var keepaliveInterval: Int
     public var keepaliveCountMax: Int
+    public var sshRecovery: SSHRecoveryMode
 
     public init(id: UUID = UUID(), name: String, address: String, port: Int = 22,
                 username: String, authentication: AuthenticationKind = .password,
                 credentialRef: UUID? = nil, keyRef: UUID? = nil,
                 savePasswordAuthorized: Bool = false, folderID: UUID? = nil,
                 isFavorite: Bool = false, favoriteOrder: Int = 0,
-                lastConnectedAt: Date? = nil, keepaliveInterval: Int = 30, keepaliveCountMax: Int = 3) {
+                lastConnectedAt: Date? = nil, keepaliveInterval: Int = 30, keepaliveCountMax: Int = 3,
+                sshRecovery: SSHRecoveryMode = .automatic) {
         self.id = id; self.name = name; self.address = address; self.port = port
         self.username = username; self.authentication = authentication
         self.credentialRef = credentialRef; self.keyRef = keyRef
@@ -53,6 +60,7 @@ public struct HostConfiguration: Codable, Equatable, Sendable, Identifiable, Fet
         self.isFavorite = isFavorite; self.favoriteOrder = favoriteOrder
         self.lastConnectedAt = lastConnectedAt
         self.keepaliveInterval = keepaliveInterval; self.keepaliveCountMax = keepaliveCountMax
+        self.sshRecovery = sshRecovery
     }
 
     /// Older exported metadata may predate the v2 authorization/order fields. Absence never
@@ -74,6 +82,7 @@ public struct HostConfiguration: Codable, Equatable, Sendable, Identifiable, Fet
         lastConnectedAt = try values.decodeIfPresent(Date.self, forKey: .lastConnectedAt)
         keepaliveInterval = try values.decodeIfPresent(Int.self, forKey: .keepaliveInterval) ?? 30
         keepaliveCountMax = try values.decodeIfPresent(Int.self, forKey: .keepaliveCountMax) ?? 3
+        sshRecovery = try values.decodeIfPresent(SSHRecoveryMode.self, forKey: .sshRecovery) ?? .automatic
     }
 
     public static func databaseDateEncodingStrategy(for column: String) -> DatabaseDateEncodingStrategy { .timeIntervalSince1970 }

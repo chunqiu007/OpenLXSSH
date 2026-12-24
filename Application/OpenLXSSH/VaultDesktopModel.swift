@@ -56,25 +56,25 @@ struct VaultPreferences: Codable, Equatable {
 /// A session owner must bind consumption to the exact saved host and its new authentication request.
 @MainActor final class VaultTransientConnectionIntent {
     let hostID: UUID
-    let identity: HostConnectionIdentity
+    let identity: SSHSessionIdentity
     private var secret: SecretBytes?
     private(set) var consumed = false
     init(host: HostConfiguration, secret: SecretBytes?) {
-        hostID = host.id; identity = host.connectionIdentity; self.secret = secret
+        hostID = host.id; identity = host.sshSessionIdentity; self.secret = secret
     }
     private var boundToken: SessionToken?
     private var boundRequest: UUID?
     func bind(to token: SessionToken, host: HostConfiguration) throws {
-        guard !consumed, boundToken == nil, host.id == hostID, host.connectionIdentity == identity else { throw SecurityUIFailure.notAuthorized }
+        guard !consumed, boundToken == nil, host.id == hostID, host.sshSessionIdentity == identity else { throw SecurityUIFailure.notAuthorized }
         boundToken = token
     }
     func bindPrimaryRequest(_ id: UUID, token: SessionToken, host: HostConfiguration) throws {
-        guard !consumed, boundToken == token, boundRequest == nil, host.id == hostID, host.connectionIdentity == identity else { throw SecurityUIFailure.notAuthorized }
+        guard !consumed, boundToken == token, boundRequest == nil, host.id == hostID, host.sshSessionIdentity == identity else { throw SecurityUIFailure.notAuthorized }
         boundRequest = id
     }
     func take(for host: HostConfiguration, token: SessionToken, primaryRequestID: UUID) throws -> SecretBytes? {
         guard !consumed, boundToken == token, boundRequest == primaryRequestID,
-              host.id == hostID, host.connectionIdentity == identity else { throw SecurityUIFailure.notAuthorized }
+              host.id == hostID, host.sshSessionIdentity == identity else { throw SecurityUIFailure.notAuthorized }
         consumed = true
         let value = secret; secret = nil
         return value

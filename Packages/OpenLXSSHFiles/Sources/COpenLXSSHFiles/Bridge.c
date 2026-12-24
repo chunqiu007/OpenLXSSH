@@ -6,10 +6,12 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <netinet/tcp_fsm.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #include <time.h>
 #include <limits.h>
@@ -27,12 +29,26 @@ union rf_allocation {
         size_t padding; /* Keep 32-byte header (16-byte aligned on arm64). */
     } meta;
 };
+enum shell_step { STEP_READ, STEP_WRITE, STEP_RESIZE, STEP_EOF, STEP_EXIT, STEP_CLOSE };
+/* Owned only by the serial shell queue. Allocated only on backpressure, and bounded
+ * across all send callbacks within one public libssh2 call. Never contains plaintext. */
+typedef struct {
+    unsigned char *bytes;
+    size_t length, offset;
+    int flags, result;
+    enum shell_step step;
+    const void *argument;
+    size_t argument_length;
+} shell_output;
 struct rf_connection {
     LIBSSH2_SESSION *session;
     LIBSSH2_SFTP *sftp;
     LIBSSH2_CHANNEL *shell;
     int shell_pty;
     int shell_started;
+    int shell_socket_error;
+    int shell_reading;
+    shell_output output;
     int shell_close_sent;
     int socket;
     int handshaken;
@@ -83,18 +99,75 @@ static LIBSSH2_REALLOC_FUNC(session_realloc) {
     memcpy(next, ptr, old->meta.size < count ? old->meta.size : count);
     session_free_block(ptr, abstract); return next;
 }
+int rf_tcp_can_retry_shell_error(int fd, int error) {
+    switch(error) {
+    case ENETDOWN: case ENETUNREACH: case EHOSTDOWN: case EHOSTUNREACH:
+    case EADDRNOTAVAIL: case ENOBUFS: case EINTR:
+        break;
+    default:
+        return 0; /* Includes reset, aborted, broken pipe and actual TCP timeout. */
+    }
+    struct tcp_connection_info info = {0};
+    socklen_t length = sizeof(info);
+    return getsockopt(fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &info, &length) == 0 &&
+           length >= sizeof(info.tcpi_state) && info.tcpi_state == TCPS_ESTABLISHED;
+}
+int rf_shell_take_socket_error(rf_connection *c) {
+    if(!c) return 0;
+    int error = c->shell_socket_error;
+    c->shell_socket_error = 0;
+    return error;
+}
+static ssize_t session_socket_failure(rf_connection *c, int error) {
+    if(!c->shell_started || error == EAGAIN) return -error;
+    c->shell_socket_error = error;
+    return rf_tcp_can_retry_shell_error(c->socket, error) ? -EAGAIN : -error;
+}
+static void discard_shell_output(rf_connection *c) {
+    if(c->output.bytes) {
+        OPENSSL_cleanse(c->output.bytes, c->output.length);
+        free(c->output.bytes);
+        c->output = (shell_output){0};
+    }
+}
 /* A rejected/cancelled keyboard reply must not accidentally send empty/partial secrets. */
 static LIBSSH2_SEND_FUNC(session_send) {
     rf_connection *c = *abstract;
     if(atomic_load(&c->cancelled) || rf_cancelled(c->operation_cancel)) return -ECANCELED;
-    ssize_t rc = send(socket, buffer, length, flags);
-    return rc < 0 ? -errno : rc;
+    shell_output *out = &c->output;
+    ssize_t rc = out->bytes ? -EAGAIN : send(socket, buffer, length, flags);
+    if(rc < 0 && !out->bytes) rc = session_socket_failure(c, errno);
+    if(!c->shell_started || (rc < 0 && rc != -EAGAIN) || rc == (ssize_t)length) return rc;
+
+    /* libssh2 1.11.1 pins a partially sent packet to the originating API. On abort,
+     * session_free would then try a different packet (channel close) and loop on
+     * EAGAIN. Own only the unsent encrypted suffix here. The outer step still reports
+     * EAGAIN until flush_shell_output has actually sent every byte to the socket. */
+    size_t sent = rc > 0 ? (size_t)rc : 0;
+    size_t remaining = length - sent;
+    if(remaining > RF_SHELL_WINDOW - out->length || (out->bytes && out->flags != flags)) return -ENOBUFS;
+    if(!out->bytes) {
+        out->bytes = malloc(RF_SHELL_WINDOW);
+        if(!out->bytes) return -ENOMEM;
+        out->flags = flags;
+    }
+    memcpy(out->bytes + out->length, (const unsigned char *)buffer + sent, remaining);
+    out->length += remaining;
+    return (ssize_t)length;
 }
 static LIBSSH2_RECV_FUNC(session_recv) {
     rf_connection *c = *abstract;
     if(atomic_load(&c->cancelled) || rf_cancelled(c->operation_cancel)) return -ECANCELED;
+    if(c->output.bytes) return -EAGAIN; /* Finish the current step before reading more TCP. */
     ssize_t rc = recv(socket, buffer, length, flags);
-    return rc < 0 ? -errno : rc;
+    if(rc == 0 && c->shell_started) {
+        c->shell_socket_error = RF_SHELL_SOCKET_EOF;
+        /* channel_read_ex drains TCP before inspecting already authenticated channel
+         * data and EOF. Let it deliver those first when FIN follows in the same turn.
+         * rf_shell_read_step turns a bare FIN into a failure before returning to Swift. */
+        if(c->shell_reading) return -EAGAIN;
+    }
+    return rc < 0 ? session_socket_failure(c, errno) : rc;
 }
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static int init_result = -1;
@@ -379,7 +452,7 @@ int rf_shell_request_pty(rf_connection *c, int columns, int rows, rf_cancel *can
         rc = wait_ready(c, cancel, deadline); if(rc) return rc;
     }
 }
-int rf_shell_start(rf_connection *c, rf_cancel *cancel, double timeout) {
+static int start_terminal(rf_connection *c, rf_cancel *cancel, double timeout, const char *tmux_command) {
     int rc = shell_channel_guard(c, cancel); if(rc) return rc;
     if(c->shell_started || !c->shell_pty || !isfinite(timeout) || timeout <= 0 || timeout > 300) return RF_INVALID;
     double deadline = now() + timeout;
@@ -393,11 +466,49 @@ int rf_shell_start(rf_connection *c, rf_cancel *cancel, double timeout) {
     }
     for(;;) {
         rc = check(c, cancel, deadline); if(rc) return rc;
-        rc = libssh2_channel_process_startup(c->shell, "shell", 5, NULL, 0);
+        rc = tmux_command ? libssh2_channel_process_startup(c->shell, "exec", 4, tmux_command,
+                                                           (unsigned int)strlen(tmux_command))
+                          : libssh2_channel_process_startup(c->shell, "shell", 5, NULL, 0);
         if(rc == 0) { c->shell_started = 1; return 0; }
         if(rc != LIBSSH2_ERROR_EAGAIN) return rc;
         rc = wait_ready(c, cancel, deadline); if(rc) return rc;
     }
+}
+int rf_shell_start(rf_connection *c, rf_cancel *cancel, double timeout) {
+    return start_terminal(c, cancel, timeout, NULL);
+}
+int rf_shell_start_tmux(rf_connection *c, const char *name, int attach_only, rf_cancel *cancel, double timeout) {
+    /* No arbitrary command or user-supplied shell text crosses this API. */
+    static const char prefix[] = "openlxssh-";
+    size_t offset = sizeof(prefix) - 1;
+    if(!name || strncmp(name, prefix, offset) != 0 ||
+       strspn(name + offset, "0123456789abcdef") != 32 || name[offset + 32] != '\0' ||
+       (attach_only != 0 && attach_only != 1)) return RF_INVALID;
+    char command[128];
+    int length = snprintf(command, sizeof(command), attach_only ?
+        "exec tmux attach-session -d -t '=%s'" : "exec tmux new-session -A -D -s '%s'", name);
+    if(length < 1 || (size_t)length >= sizeof(command)) return RF_INVALID;
+    return start_terminal(c, cancel, timeout, command);
+}
+static int finish_shell_step(rf_connection *c, enum shell_step step, const void *arg, size_t len, int result) {
+    shell_output *out = &c->output;
+    if(!out->bytes || (result < 0 && result != LIBSSH2_ERROR_EAGAIN)) return result;
+    out->step = step; out->argument = arg; out->argument_length = len; out->result = result;
+    return LIBSSH2_ERROR_EAGAIN;
+}
+static int flush_shell_output(rf_connection *c, enum shell_step step, const void *arg, size_t len) {
+    shell_output *out = &c->output;
+    if(out->step != step || out->argument != arg || out->argument_length != len) return RF_INVALID;
+    if(atomic_load(&c->cancelled)) return RF_CANCELLED;
+    ssize_t rc = send(c->socket, out->bytes + out->offset, out->length - out->offset, out->flags);
+    if(rc < 0) {
+        return session_socket_failure(c, errno) == -EAGAIN ? LIBSSH2_ERROR_EAGAIN : LIBSSH2_ERROR_SOCKET_SEND;
+    }
+    out->offset += (size_t)rc;
+    if(out->offset < out->length) return LIBSSH2_ERROR_EAGAIN;
+    int result = out->result;
+    discard_shell_output(c);
+    return result;
 }
 int rf_shell_poll(rf_connection *c, rf_cancel *cancel) {
     int rc = shell_channel_guard(c, cancel); if(rc) return rc;
@@ -408,6 +519,7 @@ int rf_shell_poll(rf_connection *c, rf_cancel *cancel) {
     if(fd.revents & POLLIN) result |= RF_SHELL_POLL_READABLE;
     if(fd.revents & POLLOUT) result |= RF_SHELL_POLL_WRITABLE;
     if(fd.revents & (POLLHUP | POLLERR | POLLNVAL)) result |= RF_SHELL_POLL_HANGUP;
+    if(c->output.bytes) return result | RF_SHELL_POLL_OUTBOUND;
     if(libssh2_poll_channel_read(c->shell, 0)) result |= RF_SHELL_POLL_BUFFERED;
     int directions = libssh2_session_block_directions(c->session);
     if(directions & LIBSSH2_SESSION_BLOCK_OUTBOUND) result |= RF_SHELL_POLL_OUTBOUND;
@@ -417,22 +529,37 @@ int rf_shell_poll(rf_connection *c, rf_cancel *cancel) {
 int rf_shell_read_step(rf_connection *c, char *bytes, size_t length, rf_cancel *cancel) {
     int rc = shell_channel_guard(c, cancel); if(rc) return rc;
     if(!c->shell_started || !bytes || length < 1 || length > RF_SHELL_MAX_CHUNK) return RF_INVALID;
-    return (int)libssh2_channel_read_ex(c->shell, 0, bytes, length);
+    if(c->output.bytes) return flush_shell_output(c, STEP_READ, bytes, length);
+    c->shell_reading = 1;
+    rc = (int)libssh2_channel_read_ex(c->shell, 0, bytes, length);
+    c->shell_reading = 0;
+    if(c->shell_socket_error == RF_SHELL_SOCKET_EOF &&
+       (rc == LIBSSH2_ERROR_EAGAIN || (rc == 0 && !libssh2_channel_eof(c->shell)))) {
+        return LIBSSH2_ERROR_SOCKET_RECV;
+    }
+    return finish_shell_step(c, STEP_READ, bytes, length, rc);
 }
 int rf_shell_write_step(rf_connection *c, const char *bytes, size_t length, rf_cancel *cancel) {
     int rc = shell_channel_guard(c, cancel); if(rc) return rc;
     if(!c->shell_started || !bytes || length < 1 || length > RF_SHELL_MAX_WRITE) return RF_INVALID;
-    return (int)libssh2_channel_write_ex(c->shell, 0, bytes, length);
+    if(c->output.bytes) return flush_shell_output(c, STEP_WRITE, bytes, length);
+    rc = (int)libssh2_channel_write_ex(c->shell, 0, bytes, length);
+    return finish_shell_step(c, STEP_WRITE, bytes, length, rc);
 }
 int rf_shell_resize_step(rf_connection *c, int columns, int rows, rf_cancel *cancel) {
     int rc = shell_channel_guard(c, cancel); if(rc) return rc;
     if(!c->shell_started || columns < 1 || columns > 65535 || rows < 1 || rows > 65535) return RF_INVALID;
-    return libssh2_channel_request_pty_size_ex(c->shell, columns, rows, 0, 0);
+    size_t size = ((size_t)columns << 16) | (size_t)rows;
+    if(c->output.bytes) return flush_shell_output(c, STEP_RESIZE, NULL, size);
+    rc = libssh2_channel_request_pty_size_ex(c->shell, columns, rows, 0, 0);
+    return finish_shell_step(c, STEP_RESIZE, NULL, size, rc);
 }
 int rf_shell_send_eof_step(rf_connection *c, rf_cancel *cancel) {
     int rc = shell_channel_guard(c, cancel); if(rc) return rc;
     if(!c->shell_started) return RF_INVALID;
-    return libssh2_channel_send_eof(c->shell);
+    if(c->output.bytes) return flush_shell_output(c, STEP_EOF, NULL, 0);
+    rc = libssh2_channel_send_eof(c->shell);
+    return finish_shell_step(c, STEP_EOF, NULL, 0, rc);
 }
 int rf_shell_eof(rf_connection *c, rf_cancel *cancel) {
     int rc = shell_channel_guard(c, cancel); if(rc) return rc;
@@ -444,7 +571,8 @@ int rf_shell_exit_step(rf_connection *c, rf_shell_exit *result, rf_cancel *cance
     if(!libssh2_channel_eof(c->shell)) return LIBSSH2_ERROR_EAGAIN;
     /* Do not call libssh2_poll here: fixed 1.11.1 may drive transport I/O even at timeout=0.
      * wait_closed is the public nonblocking EOF->close API and retains its own EAGAIN state. */
-    rc = libssh2_channel_wait_closed(c->shell);
+    if(c->output.bytes) rc = flush_shell_output(c, STEP_EXIT, NULL, 0);
+    else rc = finish_shell_step(c, STEP_EXIT, NULL, 0, libssh2_channel_wait_closed(c->shell));
     if(rc) return rc;
     memset(result, 0, sizeof(*result));
     result->status = libssh2_channel_get_exit_status(c->shell);
@@ -457,7 +585,8 @@ int rf_shell_exit_step(rf_connection *c, rf_shell_exit *result, rf_cancel *cance
 }
 int rf_shell_close_step(rf_connection *c, rf_cancel *cancel) {
     int rc = shell_channel_guard(c, cancel); if(rc) return rc;
-    rc = libssh2_channel_close(c->shell);
+    if(c->output.bytes) rc = flush_shell_output(c, STEP_CLOSE, NULL, 0);
+    else rc = finish_shell_step(c, STEP_CLOSE, NULL, 0, libssh2_channel_close(c->shell));
     if(rc == 0) c->shell_close_sent = 1;
     return rc;
 }
@@ -618,6 +747,7 @@ void rf_connection_close(rf_connection *c) {
     /* Cancellation is terminal: no reuse of partially completed libssh2 state. */
     atomic_store(&c->cancelled, 1);
     shutdown(c->socket, SHUT_RDWR);
+    discard_shell_output(c);
     libssh2_session_set_blocking(c->session, 1);
     libssh2_session_set_timeout(c->session, 100);
     for(size_t i = 0; i < 64; ++i) {

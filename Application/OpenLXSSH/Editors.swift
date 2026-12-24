@@ -301,7 +301,7 @@ struct SettingsEditor: View {
         case .connection:
             HStack(spacing: 8) {
                 Text("快速预设").font(.caption).foregroundStyle(.secondary)
-                ForEach([("高稳 15 秒", "15", "3"), ("标准 30 秒", "30", "3"), ("省电 60 秒", "60", "3"), ("关闭", "0", "3")], id: \.0) { label, iv, cnt in
+                ForEach([("快速检测 15 秒", "15", "3"), ("标准 30 秒", "30", "3"), ("省电 60 秒", "60", "3"), ("关闭", "0", "3")], id: \.0) { label, iv, cnt in
                     let active = editor.draft.interval == iv && editor.draft.count == cnt
                     Button(label) {
                         editor.draft.interval = iv
@@ -316,7 +316,7 @@ struct SettingsEditor: View {
             field("新主机默认 TCP 失败探测次数", range: "1–10 次；默认 3", id: "settings.count", binding: $editor.draft.count)
             note("连接空闲后由系统发送 TCP 保活；未响应时按相同间隔重试，到达失败次数后由系统判定连接失效。实际时刻由系统调度，不是固定的 SSH 响应截止时间。间隔 0 关闭；只用于以后新建的主机，已有主机和打开的连接不变。")
             note("保活不申请额外 SSH 通道或执行命令；TCP 仍响应时不能据此判断远端 SSH 程序是否卡住。保活不能保证远端任务在断线后继续。")
-            note("连接超时按连接与认证阶段的安全策略处理。默认不自动重连、不执行启动命令，不支持自动跳板或端口转发。")
+            note("SSH 意外断开后默认自动重连。可在主机的“高级 · 保活与重连”中改为手动重连，或选择使用远端 tmux 保留工作现场。一次性密码和验证码需要重新输入。")
         case .files:
             Picker("同名文件", selection: $editor.draft.value.fileConflictPolicy) {
                 Text("每次询问（默认）").tag(FileConflictPreference.ask)

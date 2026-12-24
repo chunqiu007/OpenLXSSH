@@ -261,6 +261,23 @@ struct AppCloseRequestState {
     }
 }
 
+extension SSHRecoveryMode {
+    var displayName: String {
+        switch self {
+        case .manual: "手动重连"
+        case .automatic: "自动重连"
+        case .tmux: "自动重连并续接 tmux"
+        }
+    }
+    var explanation: String {
+        switch self {
+        case .manual: "短时网络中断会先等待原连接恢复。连接失效后，由你手动重连。"
+        case .automatic: "网络恢复后在原标签重新登录。新 Shell 可能回到初始目录。需要保留目录、容器或前台任务时，请选用 tmux 续接。"
+        case .tmux: "首次连接会在远端运行 tmux，每个标签独立保留工作现场。需要登录主机已安装 tmux 并允许执行命令。关闭标签会保留远端会话，结束任务请在会话中执行 exit。"
+        }
+    }
+}
+
 struct HostConnectionIdentity: Equatable {
     let address: String
     let port: Int
@@ -272,11 +289,23 @@ struct HostConnectionIdentity: Equatable {
     let keepaliveInterval: Int
     let keepaliveCountMax: Int
 }
+/// The SSH startup policy is part of terminal authorization, but changing it must not
+/// invalidate a concurrent SFTP listing, authentication prompt or transfer.
+struct SSHSessionIdentity: Equatable {
+    let connection: HostConnectionIdentity
+    let recovery: SSHRecoveryMode
+}
 extension HostConfiguration {
     var connectionIdentity: HostConnectionIdentity {
         HostConnectionIdentity(address: address, port: port, username: username, authentication: authentication,
             keyRef: keyRef, credentialRef: credentialRef, savePasswordAuthorized: savePasswordAuthorized,
             keepaliveInterval: keepaliveInterval, keepaliveCountMax: keepaliveCountMax)
+    }
+    var sshSessionIdentity: SSHSessionIdentity {
+        SSHSessionIdentity(connection: connectionIdentity, recovery: sshRecovery)
+    }
+    func matchesSSHSession(of other: HostConfiguration) -> Bool {
+        id == other.id && sshSessionIdentity == other.sshSessionIdentity
     }
 
     /// Request/authorization comparisons include the stable row identity and

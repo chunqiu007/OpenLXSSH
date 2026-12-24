@@ -13,20 +13,21 @@ import OpenLXSSHTrust
 /// These tests exercise real App driver/controller/editor consumers with a virtual
 /// transport boundary and fake credentials. They are NOT real SSH/shell/Keychain gates.
 @MainActor final class NativeSessionAdapterTests: XCTestCase {
-    private func fixture(saved: Bool = false) throws -> AdapterFixture {
+    private func fixture(saved: Bool = false, recovery: SSHRecoveryMode = .automatic,
+                         delays: [Duration] = SessionController.defaultReconnectDelays) throws -> AdapterFixture {
         let root = try AppDataLocation.canonical(FileManager.default.temporaryDirectory)
             .appendingPathComponent("OpenLXSSH-AppTests-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         let reference = UUID()
         let host = HostConfiguration(name: "native logical boundary", address: "never-connected.invalid", username: "fixture",
-            credentialRef: saved ? reference : nil, savePasswordAuthorized: saved)
+            credentialRef: saved ? reference : nil, savePasswordAuthorized: saved, sshRecovery: recovery)
         let repository = AdapterRepository(hosts: [host], credentials: saved ? [.init(id: reference, purpose: .password, isSavingAuthorized: true)] : [])
         let credentials = AdapterCredentials()
         let security = SecurityCoordinator(repository: repository, location: .isolated(root), credentials: credentials)
         let connector = AdapterConnector()
         let builder = NativeSessionBuilder(repository: repository, security: security,
             environment: SessionEnvironment(location: .isolated(root)), connector: connector)
-        let controller = SessionController(repository: repository, credentials: credentials, builder: builder)
+        let controller = SessionController(repository: repository, credentials: credentials, builder: builder, reconnectDelays: delays)
         addTeardownBlock {
             await repository.markConnectedGate.release()
             await repository.metadataGate.release(); await repository.snapshotGate.release(); await credentials.gate.release(); await connector.cancelAll()
@@ -101,6 +102,7 @@ import OpenLXSSHTrust
             let driver = try XCTUnwrap(tab.driver as? NativeSessionDriver)
             let request = try await f.connector.request(0)
             XCTAssertEqual(request.options.operationTimeout, 10); XCTAssertEqual(request.options.interactionTimeout, 120)
+            XCTAssertEqual(request.options.shellIOTimeout, 60); XCTAssertNil(request.options.tmux)
             XCTAssertEqual(request.options.authenticationTimeout, 300)
             if interval == 0 { XCTAssertNil(request.options.keepalive) }
             else {
@@ -470,7 +472,7 @@ import OpenLXSSHTrust
             await f.controller.closeTab(tab.id)
         }
     }
-    func testEstablishedReceiveFailurePreservesHistoryAndRequiresExplicitReconnect() async throws {
+    func testManualModePreservesHistoryAndRequiresExplicitReconnect() async throws {
         let failures: [any Error] = [
             NativeShellError(.transport, operation: "read", code: -43, stages: [.authenticated, .shellReady]),
             NativeShellError(.transport, operation: "read", code: -43),
@@ -478,7 +480,7 @@ import OpenLXSSHTrust
             FileServiceError(.transport, operation: "read", code: -43)
         ]
         for failure in failures {
-            let f = try fixture(), (tab, driver, _, index) = try await opened(f), transport = AdapterTransport()
+            let f = try fixture(recovery: .manual), (tab, driver, _, index) = try await opened(f), transport = AdapterTransport()
             await f.connector.succeed(index, transport: transport); try await nextState(driver, .connected)
             XCTAssertEqual(tab.status, "已连接")
             let oldToken = try XCTUnwrap(driver.token), terminalID = ObjectIdentifier(driver.terminal)
@@ -494,6 +496,7 @@ import OpenLXSSHTrust
             XCTAssertNotEqual(driver.state, .failed(.authenticationFailed))
             await Task.yield()
             let beforeManualRetry = await f.connector.count
+            XCTAssertNil(tab.recovery); XCTAssertNil(tab.reconnectWait)
             XCTAssertEqual(beforeManualRetry, 1, "A connected IO failure cannot silently reconnect")
 
             f.controller.reconnect(tab.id)
@@ -508,6 +511,246 @@ import OpenLXSSHTrust
             await f.controller.closeTab(tab.id)
         }
     }
+    private func interrupted(_ f: AdapterFixture) async throws -> (SessionTab, NativeSessionDriver, AdapterTransport) {
+        let (tab, driver, _, index) = try await opened(f), transport = AdapterTransport()
+        await f.connector.succeed(index, transport: transport)
+        try await nextState(driver, .connected)
+        try await transport.waitForReceive()
+        transport.failReceive(NativeShellError(.transport, operation: "read", code: -43, socketIssue: .systemError(ECONNRESET)))
+        try await wait { tab.waitingToReconnect }
+        return (tab, driver, transport)
+    }
+
+    func testAutoRecoveryDrainsOldTransportRechecksCredentialAndNeverReplaysInput() async throws {
+        let f = try fixture(saved: true, delays: [.milliseconds(100), .milliseconds(25)])
+        let (tab, driver, first, index) = try await opened(f), transport = AdapterTransport()
+        _ = try await first.primary(primary(first))
+        await f.connector.succeed(index, transport: transport); try await nextState(driver, .connected)
+        let originalView = driver.terminal, generation = try XCTUnwrap(driver.token).generation
+        try originalView.feedApplicationOutput(Data("previous output\r\n".utf8))
+        try await transport.waitForReceive(); transport.holdClose = true
+        XCTAssertTrue(driver.admitInput([65, 66][...]))
+        try await transport.waitForWrite()
+        XCTAssertTrue(driver.admitInput([67, 68][...]))
+        transport.failReceive(NativeShellError(.transport, operation: "read", code: -43, socketIssue: .systemError(ECONNRESET)))
+        try await wait { transport.closeEntered }
+        try await Task.sleep(for: .milliseconds(130))
+        let beforeDrain = await f.connector.count
+        XCTAssertEqual(beforeDrain, 1); XCTAssertNil(tab.recovery); XCTAssertFalse(originalView.inputEnabled)
+        transport.releaseClose()
+        try await wait { tab.waitingToReconnect }
+        XCTAssertTrue(tab.isReusable); XCTAssertTrue(f.controller.reusableTab(for: f.host) === tab)
+        XCTAssertTrue(tab.status.contains("自动重连")); XCTAssertFalse(driver.admitInput([69][...]))
+        XCTAssertEqual(driver.failureDetail?.socketIssue, .systemError(ECONNRESET))
+        XCTAssertTrue(driver.failureDetail?.diagnostic.contains("errno") == true)
+        await f.repository.rename(f.host.id)
+        let second = try await f.connector.request(1)
+        XCTAssertTrue(first.token.isCancelled); XCTAssertTrue(transport.closed); XCTAssertNil(second.options.tmux)
+        XCTAssertEqual(driver.token?.generation, generation + 1)
+        let beforeTrust = await f.credentials.readCount
+        XCTAssertEqual(beforeTrust, 1, "No credential may be read by the retry timer")
+        _ = try await second.primary(primary(second))
+        let replacement = AdapterTransport()
+        await f.connector.succeed(1, transport: replacement); try await nextState(driver, .connected)
+        try await replacement.waitForReceive()
+        XCTAssertTrue(driver.terminal === originalView); XCTAssertTrue(driver.terminal.text.contains("previous output"))
+        XCTAssertTrue(driver.terminal.inputEnabled); XCTAssertEqual(replacement.writeCount, 0)
+        XCTAssertTrue(tab.newShellAfterReconnect); XCTAssertNil(tab.issue); XCTAssertNil(tab.recovery)
+        let reads = await f.credentials.readCount
+        XCTAssertEqual(reads, 2)
+        f.controller.disconnect(tab.id); try await wait { driver.canReconnect }
+        XCTAssertNil(tab.recovery)
+    }
+
+    func testAutoRecoveryTmuxAttachesOnlyToItsOwnTabAfterDialFailure() async throws {
+        let f = try fixture(recovery: .tmux, delays: [.milliseconds(40), .milliseconds(40)])
+        let (a, first, request, index) = try await opened(f), (b, second, other, otherIndex) = try await opened(f)
+        let name = try XCTUnwrap(request.options.tmux)
+        XCTAssertFalse(name.attachOnly); XCTAssertEqual(name.tabID, a.id)
+        XCTAssertNotEqual(other.options.tmux?.name, name.name)
+        XCTAssertTrue(f.controller.connectionInfo(for: a).contains(name.name))
+        let original = AdapterTransport(), unaffected = AdapterTransport()
+        await f.connector.succeed(index, transport: original); await f.connector.succeed(otherIndex, transport: unaffected)
+        try await original.waitForReceive(); try await unaffected.waitForReceive()
+        f.controller.splitWithTab(a.id, axis: .horizontal)
+        f.controller.select(b.id)
+        let split = try XCTUnwrap(f.controller.activeSplit)
+        original.failReceive(NativeShellError(.transport, operation: "read", code: -43, socketIssue: .endOfStream))
+        let retry = try await f.connector.request(2)
+        XCTAssertEqual(retry.options.tmux, NativeTmuxSession(tabID: a.id, attachOnly: true))
+        await f.connector.fail(2, error: FileServiceError(.transport, operation: "connect", code: Int64(ENETUNREACH)))
+        let retryAgain = try await f.connector.request(3)
+        XCTAssertEqual(retryAgain.options.tmux, retry.options.tmux)
+        let replacement = AdapterTransport()
+        await f.connector.succeed(3, transport: replacement); try await nextState(first, .connected)
+        XCTAssertFalse(a.newShellAfterReconnect); XCTAssertNil(a.recovery)
+        XCTAssertEqual(f.controller.activeSplit, split); XCTAssertTrue(f.controller.selectedTab === b)
+        XCTAssertFalse(other.token.isCancelled); XCTAssertEqual(second.state, .connected)
+        XCTAssertEqual(replacement.writeCount, 0, "tmux uses authenticated PTY startup, never typed terminal input")
+        try await replacement.waitForReceive()
+        replacement.releaseReceive(.exit(NativeShellExit(reportedStatus: 127, signal: nil)))
+        try await wait { first.canReconnect }
+        XCTAssertNil(a.recovery); XCTAssertEqual(first.failureDetail?.category, .tmuxEnded)
+        XCTAssertTrue(a.issue?.message.contains("tmux") == true)
+    }
+
+    func testAutoRecoveryReusesNeitherOneTimePasswordNorSavedFallback() async throws {
+        let f = try fixture(saved: true, delays: [.milliseconds(40)])
+        let intent = VaultTransientConnectionIntent(host: f.host, secret: .init(utf8: UUID().uuidString))
+        let prepared = try await f.controller.prepareTransient(f.host, intent: intent, candidateBuilder: f.builder) { id in
+            f.controller.select(id); return true
+        }
+        try prepared.commit()
+        let tab = try XCTUnwrap(f.controller.selectedTab), first = try await f.connector.request(0)
+        _ = try await first.primary(primary(first))
+        let initial = AdapterTransport()
+        await f.connector.succeed(0, transport: initial); try await initial.waitForReceive()
+        initial.failReceive(NativeShellError(.transport, operation: "read", code: -43))
+        let next = try await f.connector.request(1)
+        let pending = Task { try await next.primary(primary(next)) }
+        let prompt = try await nextPrompt(tab)
+        XCTAssertEqual(prompt.payload, .initialPassword); XCTAssertTrue(intent.consumed)
+        f.controller.cancelChallenge(prompt, tabID: tab.id)
+        do { _ = try await pending.value; XCTFail("Cancelled primary returned a credential") } catch {}
+        let reads = await f.credentials.readCount
+        XCTAssertEqual(reads, 0); XCTAssertTrue(next.token.isCancelled)
+        try await wait { tab.canReconnect }; XCTAssertNil(tab.recovery)
+    }
+
+    func testAutoRecoveryStopsOnTrustChangeOrAuthenticationFailure() async throws {
+        for changed in [false, true] {
+            let f = try fixture(saved: true, delays: [.milliseconds(60), .milliseconds(20)])
+            let (tab, driver, _) = try await interrupted(f)
+            let request = try await f.connector.request(1)
+            if changed {
+                let fact = try await changedFact(request.configuration.host)
+                await f.connector.failAfterNativeCleanup(1, error: NativeShellError(.untrusted, operation: "host-key", changedHostKey: fact))
+                let prompt = try await nextTrust(tab)
+                XCTAssertEqual(prompt.changed, fact)
+            } else {
+                await f.connector.fail(1, error: NativeShellError(.authentication, operation: "primary-authentication", code: -18))
+            }
+            try await wait { driver.canReconnect }
+            XCTAssertNil(tab.recovery); XCTAssertNil(tab.reconnectWait)
+            try await Task.sleep(for: .milliseconds(50))
+            let count = await f.connector.count, reads = await f.credentials.readCount
+            XCTAssertEqual(count, 2); XCTAssertEqual(reads, 0)
+        }
+    }
+
+    func testAutoRecoveryDoesNotFollowEditedEndpointOrRevokedPassword() async throws {
+        for edit in [true, false] {
+            let f = try fixture(saved: true, delays: [.milliseconds(100)])
+            let (tab, _, _) = try await interrupted(f)
+            if edit { await f.repository.changeEndpoint(f.host.id) }
+            else { await f.repository.revokePassword(f.host.id) }
+            try await wait { tab.recovery == nil && tab.preparation == nil }
+            let count = await f.connector.count, reads = await f.credentials.readCount
+            XCTAssertEqual(count, 1); XCTAssertEqual(reads, 0)
+            XCTAssertEqual(tab.host, f.host); XCTAssertEqual(tab.issue?.code, "session.recoveryConfigurationChanged")
+        }
+    }
+
+    func testAutoRecoveryIsFiniteEvenWhenEveryReplacementImmediatelyDisconnects() async throws {
+        for dialFails in [false, true] {
+            let f = try fixture(delays: [.milliseconds(50), .milliseconds(30)])
+            let (tab, driver, _) = try await interrupted(f)
+            for index in 1...2 {
+                _ = try await f.connector.request(index)
+                if dialFails { await f.connector.fail(index, error: FileServiceError(.timeout, operation: "connect")) }
+                else {
+                    let next = AdapterTransport()
+                    await f.connector.succeed(index, transport: next); try await next.waitForReceive()
+                    next.failReceive(NativeShellError(.transport, operation: "read", code: -43))
+                }
+            }
+            try await wait { driver.canReconnect && tab.recovery == nil }
+            XCTAssertEqual(tab.consecutiveRetries, 2); XCTAssertNil(tab.reconnectWait); XCTAssertTrue(tab.canReconnect)
+            let count = await f.connector.count
+            XCTAssertEqual(count, 3)
+        }
+    }
+
+    func testAutoRecoveryStopsWhenCancelledClosedOrReplacedManually() async throws {
+        for scenario in 0..<4 {
+            let f = try fixture(delays: [.milliseconds(100)])
+            let (tab, driver, _) = try await interrupted(f)
+            switch scenario {
+            case 0: f.controller.disconnect(tab.id)
+            case 1: await f.controller.closeTab(tab.id)
+            case 2: f.controller.beginTermination()
+            default:
+                f.controller.reconnect(tab.id)
+                _ = try await f.connector.request(1)
+                await f.connector.succeed(1, transport: AdapterTransport()); try await nextState(driver, .connected)
+            }
+            try await Task.sleep(for: .milliseconds(130))
+            let count = await f.connector.count
+            XCTAssertEqual(count, scenario == 3 ? 2 : 1); XCTAssertNil(tab.recovery); XCTAssertNil(tab.reconnectWait)
+        }
+    }
+
+    func testAutoRecoveryIgnoresProtocolErrorsAndFailureAfterRemoteEOF() async throws {
+        for eof in [false, true] {
+            let f = try fixture(delays: [.milliseconds(10)])
+            let (tab, driver, _, index) = try await opened(f), transport = AdapterTransport()
+            await f.connector.succeed(index, transport: transport); try await transport.waitForReceive()
+            if eof {
+                transport.releaseReceive(.eof); try await transport.waitForReceiveCount(2)
+                XCTAssertFalse(driver.admitInput([90][...]))
+            }
+            transport.failReceive(NativeShellError(.transport, operation: eof ? "exit-status" : "read", code: eof ? -43 : -13))
+            try await wait { driver.canReconnect }
+            XCTAssertNil(tab.recovery); XCTAssertFalse(driver.failureDetail?.mayRecover ?? true)
+        }
+    }
+
+    func testAutoRecoveryImmediateRetryPreservesAttachOnlyAndRemainingAttempts() async throws {
+        let f = try fixture(recovery: .tmux, delays: [.seconds(15), .milliseconds(30)])
+        let (tab, driver, _) = try await interrupted(f)
+        XCTAssertEqual(tab.recovery?.attempt, 1)
+        f.controller.reconnect(tab.id)
+        let first = try await f.connector.request(1)
+        XCTAssertEqual(first.options.tmux, NativeTmuxSession(tabID: tab.id, attachOnly: true))
+        await f.connector.fail(1, error: FileServiceError(.transport, operation: "connect", code: Int64(ECONNREFUSED)))
+        let second = try await f.connector.request(2)
+        XCTAssertEqual(second.options.tmux, first.options.tmux)
+        await f.connector.succeed(2, transport: AdapterTransport())
+        try await nextState(driver, .connected)
+        XCTAssertEqual(tab.consecutiveRetries, 2); XCTAssertNil(tab.recovery)
+    }
+
+    func testAutoRecoveryStopDuringConfigurationReloadDoesNotStartANewGeneration() async throws {
+        let f = try fixture(delays: [.milliseconds(100)])
+        let (tab, driver, _) = try await interrupted(f)
+        let token = driver.token
+        await f.repository.pauseMetadataRead(1)
+        try await f.repository.metadataGate.arrived()
+        f.controller.disconnect(tab.id)
+        await f.repository.metadataGate.release()
+        await tab.preparation?.value
+        XCTAssertEqual(driver.token, token); XCTAssertEqual(tab.state, .disconnected(nil))
+        XCTAssertNil(tab.recovery); XCTAssertTrue(tab.canReconnect)
+        let count = await f.connector.count
+        XCTAssertEqual(count, 1)
+    }
+
+    func testAutoRecoveryRequiresFreshManualKeyboardResponseAndStopsOnCancel() async throws {
+        let f = try fixture(saved: true, delays: [.milliseconds(50), .milliseconds(40)])
+        let (tab, driver, _) = try await interrupted(f)
+        let attempt = try await f.connector.request(1), reply = ChallengeReply<[Data]>()
+        attempt.keyboard(challenge(1), reply)
+        let prompt = try await nextPrompt(tab)
+        XCTAssertEqual(prompt.token, driver.token)
+        guard case .keyboard = prompt.payload else { return XCTFail("Expected a fresh MFA challenge") }
+        XCTAssertFalse(driver.terminal.inputEnabled)
+        f.controller.cancelChallenge(prompt, tabID: tab.id)
+        try await wait { driver.canReconnect }
+        XCTAssertFalse(reply.resolve([])); XCTAssertNil(tab.recovery)
+        let reads = await f.credentials.readCount, count = await f.connector.count
+        XCTAssertEqual(reads, 0); XCTAssertEqual(count, 2)
+    }
+
     func testNativeSetupNetworkFailuresRespectTheTypedShellReadyFact() async throws {
         let failures: [(NativeShellError, SessionFailureDetail.Category)] = [
             (.init(.transport, operation: "dns", code: -2), .networkUnavailable),
@@ -1264,6 +1507,7 @@ private final class RetirementTestDrain: SessionDrainObserving, @unchecked Senda
     private(set) var maximumConcurrentResizes = 0
     private var resizeReplies: [CheckedContinuation<Void, any Error>] = []
     private var writeReplies: [CheckedContinuation<Void, any Error>] = []
+    private(set) var writeCount = 0
     func receive(maxBytes: Int, wait: TimeInterval, token: CancellationToken) async throws -> NativeShellReceive {
         try token.check(); receiveLimits.append(maxBytes); maximumConcurrentReceives = max(maximumConcurrentReceives, receiveReply == nil ? 1 : 2)
         return try await withCheckedThrowingContinuation { reply in
@@ -1272,6 +1516,7 @@ private final class RetirementTestDrain: SessionDrainObserving, @unchecked Senda
     }
     func write(_ bytes: Data, token: CancellationToken) async throws {
         try token.check()
+        writeCount += 1
         try await withCheckedThrowingContinuation { (reply: CheckedContinuation<Void, any Error>) in writeReplies.append(reply) }
     }
     func resize(_ size: NativeShellSize, token: CancellationToken) async throws {

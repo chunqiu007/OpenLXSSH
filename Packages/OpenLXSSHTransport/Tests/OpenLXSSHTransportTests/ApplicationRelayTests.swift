@@ -93,6 +93,24 @@ import XCTest
         view.releaseResources()
         XCTAssertNil(view.terminalDelegate); XCTAssertNil(owner)
     }
+    func testNewShellLeavesAlternateScreenAndResetsInputWithoutSendingOrErasingHistory() throws {
+        let view = NativeTerminalView()
+        defer { view.releaseResources() }
+        var sent = Data()
+        try view.installApplicationRelay(input: { sent.append(contentsOf: $0) }, resize: { _, _ in })
+        try view.feedApplicationOutput(Data("previous history\r\n\u{1b}[?1049hTUI\u{1b}[?1;1002;1004;2004h\u{1b}[31".utf8))
+        let old = try XCTUnwrap(view.terminalInputStateSnapshot())
+        XCTAssertTrue(old.isAlternateBuffer); XCTAssertTrue(old.bracketedPasteMode); XCTAssertTrue(old.focusReportingEnabled)
+        view.inputEnabled = false
+        view.prepareForNewShell()
+        let fresh = try XCTUnwrap(view.terminalInputStateSnapshot())
+        XCTAssertFalse(fresh.isAlternateBuffer); XCTAssertFalse(fresh.applicationCursor)
+        XCTAssertFalse(fresh.bracketedPasteMode); XCTAssertFalse(fresh.focusReportingEnabled)
+        XCTAssertEqual(fresh.mouseMode, .off)
+        try view.feedApplicationOutput(Data("new prompt".utf8))
+        XCTAssertTrue(view.text.contains("previous history")); XCTAssertTrue(view.text.contains("new prompt"))
+        XCTAssertFalse(view.text.contains("TUI")); XCTAssertTrue(sent.isEmpty)
+    }
 }
 
 @MainActor private final class RelayCapture { var received = 0 }

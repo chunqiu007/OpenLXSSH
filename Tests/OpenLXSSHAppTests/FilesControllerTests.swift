@@ -488,7 +488,8 @@ import OpenLXSSHTrust
         let unrelated = AppIssue(code: "files.permissionDenied", message: "fixture permission failure")
         model.issue = unrelated
 
-        let refreshed = refreshedMetadata(original)
+        var refreshed = refreshedMetadata(original)
+        refreshed.sshRecovery = .tmux
         model.show(host: refreshed)
         XCTAssertEqual(model.selectedHost, refreshed)
         XCTAssertEqual(model.state, .ready)

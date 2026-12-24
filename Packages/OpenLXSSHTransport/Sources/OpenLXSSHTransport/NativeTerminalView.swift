@@ -90,6 +90,16 @@ public final class NativeTerminalView: TerminalView {
         guard bytes.count <= 64 * 1024 else { throw TransportError.inputFull }
         feed(byteArray: Array(bytes)[...])
     }
+    /// A lost TUI may leave the parser mid-escape, in its alternate screen, or reporting
+    /// mouse/focus/paste events. Reset the local renderer before enabling a new SSH channel.
+    /// A full terminal reset would discard the normal scrollback.
+    public func prepareForNewShell() {
+        var reset = "\u{18}" // CAN discards any incomplete escape sequence.
+        if terminalInputStateSnapshot()?.isAlternateBuffer == true { reset += "\u{1b}[?1049l" }
+        reset += "\u{1b}[?1000;1004;1006;2004;2026;2031;2033;2048;5522l"
+        reset += "\u{1b}[=0u\u{1b}[!p\r\n" // Default keyboard flags and DECSTR.
+        feed(byteArray: Array(reset.utf8)[...])
+    }
     /// SwiftTerm exposes its native cursor through the public caretColor API.
     /// Assigning a cursor explicitly preserves all three colors as custom.
     public var cursorColor: NSColor {

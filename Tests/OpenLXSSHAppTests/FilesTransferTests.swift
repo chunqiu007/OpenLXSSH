@@ -995,7 +995,7 @@ private actor TransferDisconnectingService: RemoteFileService {
     var onTrust: (([SessionTrustPrompt]) -> Void)?
     var onAuthentication: ((SessionAuthenticationPrompt) -> Void)?
     init(id: UUID) { self.id = id }
-    func connect(_ configuration: SSHSessionConfiguration, primary: SessionPrimaryAuthorization) throws -> SessionToken {
+    func connect(_ configuration: SSHSessionConfiguration, primary: SessionPrimaryAuthorization, automaticReconnect: Bool = false) throws -> SessionToken {
         let value = SessionToken(sessionID: id, generation: 1); token = value; state = .connectionPending; return value
     }
     func accept(_ prompt: SessionTrustPrompt, persistence: SessionTrustPersistence) async throws {}

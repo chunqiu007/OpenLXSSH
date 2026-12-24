@@ -75,15 +75,17 @@ typealias SessionPrimaryProvider = @Sendable (SessionPrimaryRequest) async throw
     let host: HostConfiguration
     let repository: any AppRepositoryProtocol
     let credentials: any CredentialAccess
+    let allowSavedMaterial: Bool
     private var intent: VaultTransientConnectionIntent?
     private var active = true
     private var requestID: UUID?
     let isCurrent: @MainActor (SessionToken) -> Bool
     let claim: @MainActor (UUID) -> Bool
     init(host: HostConfiguration, repository: any AppRepositoryProtocol, credentials: any CredentialAccess,
-         intent: VaultTransientConnectionIntent?, isCurrent: @escaping @MainActor (SessionToken) -> Bool,
+         intent: VaultTransientConnectionIntent?, allowSavedMaterial: Bool, isCurrent: @escaping @MainActor (SessionToken) -> Bool,
          claim: @escaping @MainActor (UUID) -> Bool) {
         self.host = host; self.repository = repository; self.credentials = credentials; self.intent = intent
+        self.allowSavedMaterial = allowSavedMaterial
         self.isCurrent = isCurrent; self.claim = claim
     }
     func revoke() { active = false; intent?.cancel(); intent = nil }
@@ -92,7 +94,7 @@ typealias SessionPrimaryProvider = @Sendable (SessionPrimaryRequest) async throw
               request.purpose == (host.authentication.needsKey ? .privateKeyPassphrase : .password) else { throw SecurityUIFailure.notAuthorized }
         requestID = request.id
         let before = try await repository.securityMetadata()
-        guard current(request), before.hosts.contains(where: { $0.matchesConnection(of: host) }) else { throw SecurityUIFailure.notAuthorized }
+        guard current(request), before.hosts.contains(where: { $0.matchesSSHSession(of: host) }) else { throw SecurityUIFailure.notAuthorized }
         if let intent {
             guard request.purpose == .password else { throw SecurityUIFailure.notAuthorized }
             try intent.bindPrimaryRequest(request.id, token: request.token, host: host)
@@ -100,6 +102,7 @@ typealias SessionPrimaryProvider = @Sendable (SessionPrimaryRequest) async throw
             self.intent = nil
             return value.map { SessionPrimaryMaterial(secret: $0, credential: nil) }
         }
+        guard allowSavedMaterial else { return nil }
         let ref: UUID, purpose: OpenLXSSHCore.CredentialPurpose, kind: OpenLXSSHSecurity.CredentialReference.Kind
         switch request.purpose {
         case .password:
@@ -115,7 +118,7 @@ typealias SessionPrimaryProvider = @Sendable (SessionPrimaryRequest) async throw
         let result = await credentials.read(.init(id: ref, kind: kind))
         guard current(request) else { throw CancellationError() }
         let after = try await repository.securityMetadata()
-        guard current(request), after.hosts.contains(where: { $0.matchesConnection(of: host) }), after.credentials.contains(credential),
+        guard current(request), after.hosts.contains(where: { $0.matchesSSHSession(of: host) }), after.credentials.contains(credential),
               request.key.map({ key in after.keys.contains { $0.authenticationIdentity == key.authenticationIdentity } }) ?? true else { throw SecurityUIFailure.notAuthorized }
         guard case .available(let secret) = result else { return nil }
         return SessionPrimaryMaterial(secret: secret, credential: credential)
@@ -141,7 +144,7 @@ struct SessionFailureDetail: Equatable, Sendable {
     enum Category: String, Sendable {
         case networkTimeout, networkUnavailable, connectionLost, interactionTimeout, authenticationTimeout
         case localNetworkAccessRequired
-        case authenticationRejected, trustRejected, unsupported, unknown
+        case authenticationRejected, trustRejected, unsupported, tmuxEnded, unknown
     }
     let category: Category
     /// Fixed operation identifier only, never error.description, host input or server bytes.
@@ -151,10 +154,14 @@ struct SessionFailureDetail: Equatable, Sendable {
     let closeOrigin: SessionCloseOrigin?
     let connectedSeconds: Int?
     let tcpKeepalive: NativeTCPKeepaliveSnapshot?
+    let socketIssue: NativeShellSocketIssue?
+    let mayRecover: Bool
     init(category: Category, operation: String, code: Int64?, stages: [String],
          closeOrigin: SessionCloseOrigin? = nil, connectedSeconds: Int? = nil,
-         tcpKeepalive: NativeTCPKeepaliveSnapshot? = nil) {
+         tcpKeepalive: NativeTCPKeepaliveSnapshot? = nil, socketIssue: NativeShellSocketIssue? = nil, mayRecover: Bool = false) {
         self.category = category; self.operation = operation; self.code = code; self.stages = stages
+        self.socketIssue = socketIssue
+        self.mayRecover = mayRecover
         self.closeOrigin = closeOrigin; self.connectedSeconds = connectedSeconds; self.tcpKeepalive = tcpKeepalive
     }
     var title: String {
@@ -168,6 +175,7 @@ struct SessionFailureDetail: Equatable, Sendable {
         case .authenticationRejected: "服务器拒绝认证或所选方式不可用"
         case .trustRejected: "主机身份未通过核验"
         case .unsupported: "服务器或候选后端不支持此连接"
+        case .tmuxEnded: "远端 tmux 未启动或已结束"
         case .unknown: "连接失败，原因尚不能确定"
         }
     }
@@ -176,6 +184,9 @@ struct SessionFailureDetail: Equatable, Sendable {
             return "本地网络访问尚未获准。请在 macOS“系统设置 → 隐私与安全性 → 本地网络”检查此 App 的访问权限，然后手动重试；尚未进行 SSH 握手或认证。"
         }
         if category == .connectionLost { return "连接已中断，当前标签的输出已保留。请检查连接后手动重连。" }
+        if category == .tmuxEnded {
+            return "请确认远端已安装 tmux、允许执行命令且原会话仍在。手动重连可创建新会话，也可以在主机设置中改用普通 SSH。"
+        }
         return title + "。可检查配置并手动重试；不会自动重连或猜测密码错误。"
     }
     var issue: AppIssue { AppIssue(code: "session.native." + category.rawValue, message: summary) }
@@ -183,6 +194,11 @@ struct SessionFailureDetail: Equatable, Sendable {
         var lines: [String] = ["类别：" + category.rawValue, "阶段：" + operation]
         if category == .connectionLost { lines.append("连接阶段：此前已连接") }
         if let code { lines.append("错误码：" + String(code)) }
+        switch socketIssue {
+        case .endOfStream: lines.append("TCP 读取到流结束（EOF）")
+        case .systemError(let number): lines.append("本机网络错误（errno）：" + String(number))
+        case nil: break
+        }
         if let closeOrigin { lines.append("关闭发起路径：" + closeOrigin.rawValue) }
         if let connectedSeconds { lines.append("已连接时长：" + String(connectedSeconds) + " 秒") }
         if let tcpKeepalive {
@@ -218,7 +234,7 @@ struct SessionCloseBatchResult: Equatable, Sendable {
     var onAuthentication: ((SessionAuthenticationPrompt) -> Void)? { get set }
     var automaticallyPresentsChallenges: Bool { get }
     func updateHost(_ host: HostConfiguration)
-    func connect(_ configuration: SSHSessionConfiguration, primary: SessionPrimaryAuthorization) throws -> SessionToken
+    func connect(_ configuration: SSHSessionConfiguration, primary: SessionPrimaryAuthorization, automaticReconnect: Bool) throws -> SessionToken
     func accept(_ prompt: SessionTrustPrompt, persistence: SessionTrustPersistence) async throws
     func respond(_ answer: SessionAuthenticationAnswer, to prompt: SessionAuthenticationPrompt) throws
     func cancel()
@@ -263,11 +279,11 @@ struct SessionTabDisplayMetadata: Equatable {
     var currentName: String?
     var isFavorite = false
     var isDeleted = false
-    var currentConnectionIdentity: HostConnectionIdentity?
+    var currentConnectionIdentity: SSHSessionIdentity?
     func configurationNotice(actual: HostConfiguration?) -> String {
         if isDeleted { return "保存配置已删除；本标签仍保留实际连接快照。" }
         guard let currentConnectionIdentity else { return "尚未读取当前保存配置；下列内容仅表示本标签实际连接快照。" }
-        if currentConnectionIdentity != actual?.connectionIdentity { return "当前保存的连接配置已更改；本标签仍使用下列实际连接快照，只有显式重连才读取新配置。" }
+        if currentConnectionIdentity != actual?.sshSessionIdentity { return "当前保存的连接配置已更改；本标签仍使用下列实际连接快照，只有显式重连才读取新配置。" }
         return "当前保存配置的连接参数与本标签实际快照一致。"
     }
 }
@@ -315,13 +331,24 @@ struct SessionBatchCloseReview: Identifiable, Equatable {
     }
 }
 
+struct SessionReconnect: Equatable {
+    let source: SessionToken
+    let attempt: Int
+    let limit: Int
+    let deadline: ContinuousClock.Instant
+    var remainingSeconds: Int64 {
+        let remaining = max(.zero, ContinuousClock.now.duration(to: deadline)).components
+        return remaining.seconds + (remaining.attoseconds > 0 ? 1 : 0)
+    }
+}
+
 @Observable @MainActor final class SessionTab: Identifiable {
     let id: UUID
     let hostID: UUID
     var title: String
     var displayMetadata = SessionTabDisplayMetadata()
     var displayName: String { customTitle ?? displayMetadata.currentName ?? title }
-    var configurationChanged: Bool { displayMetadata.currentConnectionIdentity.map { $0 != host?.connectionIdentity } ?? false }
+    var configurationChanged: Bool { displayMetadata.currentConnectionIdentity.map { $0 != host?.sshSessionIdentity } ?? false }
     var state: SSHSessionState = .preparing
     var issue: AppIssue?
     var trust: [SessionTrustPrompt] = []
@@ -344,11 +371,21 @@ struct SessionBatchCloseReview: Identifiable, Equatable {
     @ObservationIgnored var operation = UUID()
     @ObservationIgnored var lastActivity: UInt64 = 0
     @ObservationIgnored var markedGeneration: UInt64?
+    @ObservationIgnored var usedManualPrimary = false
+    @ObservationIgnored var reconnectWait: Task<Void, Never>?
+    @ObservationIgnored var stoppedGeneration: UInt64?
+    @ObservationIgnored var consecutiveRetries = 0
+    var recovery: SessionReconnect?
+    var newShellAfterReconnect = false
+    var tmuxSessionName: String? {
+        guard host?.sshRecovery == .tmux else { return nil }
+        return NativeTmuxSession(tabID: id, attachOnly: true).name
+    }
     var customTitle: String?
     var statusRevision: UInt64 = 0
     init(id: UUID = UUID(), host: HostConfiguration) {
         self.id = id; hostID = host.id; title = host.name; self.host = host
-        displayMetadata = .init(currentName: host.name, isFavorite: host.isFavorite, currentConnectionIdentity: host.connectionIdentity)
+        displayMetadata = .init(currentName: host.name, isFavorite: host.isFavorite, currentConnectionIdentity: host.sshSessionIdentity)
     }
     func showSearch() { searchVisible = true; searchFocusRequest = UUID() }
     func closeSearch() { searchVisible = false; focusTerminal() }
@@ -366,8 +403,16 @@ struct SessionBatchCloseReview: Identifiable, Equatable {
         case nil: break
         }
     }
+    func clearRecovery() {
+        reconnectWait?.cancel(); reconnectWait = nil; recovery = nil
+    }
+    var waitingToReconnect: Bool {
+        if case .failed = state, let recovery { return recovery.source == driver?.token }
+        return false
+    }
     var isReusable: Bool {
-        switch state {
+        if waitingToReconnect { return true }
+        return switch state {
         case .preparing, .awaitingTrust, .authenticating, .connectionPending, .connected: true
         default: false
         }
@@ -380,6 +425,12 @@ struct SessionBatchCloseReview: Identifiable, Equatable {
     }
     var status: String {
         _ = statusRevision
+        if let recovery {
+            let count = "（\(recovery.attempt)/\(recovery.limit)）"
+            if waitingToReconnect { return "\(recovery.remainingSeconds) 秒后自动重连" + count }
+            if state == .preparing || state == .connectionPending { return "正在自动重连" + count }
+        }
+        if state == .preparing { return legacyStatus }
         if let detail = driver?.failureDetail { return detail.title + "；可手动重试" }
         return legacyStatus
     }
@@ -443,6 +494,7 @@ struct TerminalSplitState: Equatable, Sendable {
     private let repository: any AppRepositoryProtocol
     private let credentials: any CredentialAccess
     private let builder: any SessionBuilding
+    private let reconnectDelays: [Duration]
     @ObservationIgnored private var transientIntents: [UUID: VaultTransientConnectionIntent] = [:]
     @ObservationIgnored private var primaryAuthorizations: [UUID: SessionPrimaryAuthorization] = [:]
     @ObservationIgnored private var preparedCandidates: [UUID: (ReadySession, VaultTransientConnectionIntent)] = [:]
@@ -454,8 +506,11 @@ struct TerminalSplitState: Equatable, Sendable {
     @ObservationIgnored var onAuthenticatedMetadata: (() -> Void)?
     @ObservationIgnored var onShowConfiguration: ((UUID) -> Void)?
     @ObservationIgnored var trustEnvironment: SessionEnvironment?
-    init(repository: any AppRepositoryProtocol, credentials: any CredentialAccess, builder: any SessionBuilding) {
+    nonisolated static let defaultReconnectDelays: [Duration] = [1, 2, 4, 8, 15, 30].map { .seconds($0) }
+    init(repository: any AppRepositoryProtocol, credentials: any CredentialAccess, builder: any SessionBuilding,
+         reconnectDelays: [Duration] = SessionController.defaultReconnectDelays) {
         self.repository = repository; self.credentials = credentials; self.builder = builder
+        self.reconnectDelays = reconnectDelays
     }
     var selectedTab: SessionTab? { tabs.first { $0.id == selectedTabID } }
     var activeSplit: TerminalSplitState? {
@@ -524,7 +579,7 @@ struct TerminalSplitState: Equatable, Sendable {
         if workspaceVisible { selectedTab?.focusTerminal() }
     }
     func reusableTab(for host: HostConfiguration) -> SessionTab? {
-        tabs.filter { $0.hostID == host.id && $0.host?.connectionIdentity == host.connectionIdentity && $0.isReusable }
+        tabs.filter { $0.hostID == host.id && $0.host?.sshSessionIdentity == host.sshSessionIdentity && $0.isReusable }
             .max { $0.lastActivity < $1.lastActivity }
     }
 
@@ -548,7 +603,7 @@ struct TerminalSplitState: Equatable, Sendable {
         do { ready = try await candidateBuilder.prepare(hostID: host.id, sessionID: id) }
         catch { intent.cancel(); throw error }
         guard !Task.isCancelled, epoch == preparationEpoch, !closingAll, !terminating, !windowCleanupAdmissionClosed,
-              ready.host.matchesConnection(of: host) else {
+              ready.host.matchesSSHSession(of: host) else {
             intent.cancel(); ready.driver.closeTab(); throw TransportError.stale
         }
         if let native = ready.driver as? NativeSessionDriver {
@@ -587,12 +642,14 @@ struct TerminalSplitState: Equatable, Sendable {
         let pending = preparedCandidates; preparedCandidates.removeAll()
         for (_, value) in pending { value.1.cancel(); value.0.driver.closeTab() }
     }
-    private func start(_ tab: SessionTab, configuration: SSHSessionConfiguration) throws {
+    private func start(_ tab: SessionTab, configuration: SSHSessionConfiguration, automatic: Bool = false) throws {
         guard let driver = tab.driver, let host = tab.host else { throw TransportError.invalidConfiguration }
         driver.updateHost(host)
         tab.primaryRequestID = nil
         let intent = transientIntents[tab.id]
+        if !automatic { tab.usedManualPrimary = intent != nil }
         let reader = SessionCredentialReadOwner(host: host, repository: repository, credentials: credentials, intent: intent,
+            allowSavedMaterial: !automatic || !tab.usedManualPrimary,
             isCurrent: { [weak self, weak tab] token in self?.isCurrent(token, tab: tab, host: host) == true },
             claim: { [weak tab] id in
                 guard let tab, tab.primaryRequestID == nil else { return false }
@@ -605,7 +662,7 @@ struct TerminalSplitState: Equatable, Sendable {
             })
         primaryAuthorizations[tab.id] = authorization
         do {
-            let token = try driver.connect(configuration, primary: authorization)
+            let token = try driver.connect(configuration, primary: authorization, automaticReconnect: automatic)
             try intent?.bind(to: token, host: host)
         } catch { revokePrimary(tab.id); driver.cancel(); throw error }
     }
@@ -685,12 +742,15 @@ struct TerminalSplitState: Equatable, Sendable {
         for tab in tabs {
             let current = catalog[tab.hostID]
             tab.displayMetadata = SessionTabDisplayMetadata(currentName: current?.name ?? tab.displayMetadata.currentName, isFavorite: current?.isFavorite ?? false,
-                isDeleted: current == nil, currentConnectionIdentity: current?.connectionIdentity)
+                isDeleted: current == nil, currentConnectionIdentity: current?.sshSessionIdentity)
         }
         displayRevision &+= 1
     }
     func connectionInfo(for tab: SessionTab) -> String {
-        let snapshot = tab.host.map { "实际连接快照：\n" + $0.username + "@" + $0.vaultEndpoint + "\n" + $0.authentication.displayName } ?? "实际连接快照不可用"
+        var snapshot = tab.host.map { host in
+            "实际连接快照：\n\(host.username)@\(host.vaultEndpoint)\n\(host.authentication.displayName) · \(host.sshRecovery.displayName)"
+        } ?? "实际连接快照不可用"
+        if let name = tab.tmuxSessionName { snapshot += "\ntmux 会话名：" + name }
         return snapshot + "\n" + tab.status + "\n\n" + tab.displayMetadata.configurationNotice(actual: tab.host)
     }
     func batchCloseReview(scope: SessionBatchCloseReview.Scope) -> SessionBatchCloseReview? {
@@ -747,7 +807,14 @@ struct TerminalSplitState: Equatable, Sendable {
             if state == .closing || state == .closed || !tab.isReusable { self.revokePrimary(tab.id) }
             if state != .authenticating { tab.authentication = nil }
             tab.reconcileDialog()
+            if case .failed = state, let token {
+                self.scheduleRecovery(tab, token: token, driver: driver)
+            } else if case .disconnected = state {
+                tab.clearRecovery()
+            }
             if state == .connected, let token, tab.markedGeneration != token.generation {
+                tab.newShellAfterReconnect = tab.recovery != nil && tab.host?.sshRecovery == .automatic
+                tab.clearRecovery()
                 tab.markedGeneration = token.generation
                 let hostID = tab.hostID
                 Task { [weak self, repository] in
@@ -764,6 +831,7 @@ struct TerminalSplitState: Equatable, Sendable {
         }
         driver.onAuthentication = { [weak tab, weak driver] prompt in
             guard let tab, let driver, tab.driver === driver, prompt.token == driver.token, tab.state == .authenticating else { return }
+            if prompt.payload == .initialPassword || prompt.payload == .privateKeyPassphrase { tab.usedManualPrimary = true }
             tab.authentication = prompt; tab.reconcileDialog()
         }
     }
@@ -776,7 +844,7 @@ struct TerminalSplitState: Equatable, Sendable {
         tab.primaryRequestID = request.id // Once, before the first suspension.
         func current() -> Bool { !Task.isCancelled && tab.primaryRequestID == request.id && isCurrent(request.token, tab: tab, host: host) }
         let before = try await repository.securityMetadata()
-        guard current(), before.hosts.contains(where: { $0.matchesConnection(of: host) }) else { throw SecurityUIFailure.notAuthorized }
+        guard current(), before.hosts.contains(where: { $0.matchesSSHSession(of: host) }) else { throw SecurityUIFailure.notAuthorized }
         if let intent = transientIntents[tabID] {
             guard request.purpose == .password else { throw SecurityUIFailure.notAuthorized }
             try intent.bindPrimaryRequest(request.id, token: request.token, host: host)
@@ -784,6 +852,7 @@ struct TerminalSplitState: Equatable, Sendable {
             transientIntents[tabID] = nil
             return value.map { SessionPrimaryMaterial(secret: $0, credential: nil) }
         }
+        guard tab.recovery == nil || !tab.usedManualPrimary else { return nil }
         let ref: UUID
         let purpose: OpenLXSSHCore.CredentialPurpose
         let kind: OpenLXSSHSecurity.CredentialReference.Kind
@@ -801,50 +870,119 @@ struct TerminalSplitState: Equatable, Sendable {
         let result = await credentials.read(.init(id: ref, kind: kind))
         guard current() else { throw CancellationError() }
         let after = try await repository.securityMetadata()
-        guard current(), after.hosts.contains(where: { $0.matchesConnection(of: host) }), after.credentials.contains(credential),
+        guard current(), after.hosts.contains(where: { $0.matchesSSHSession(of: host) }), after.credentials.contains(credential),
               request.key.map({ key in after.keys.contains { $0.authenticationIdentity == key.authenticationIdentity } }) ?? true else { throw SecurityUIFailure.notAuthorized }
         guard case .available(let secret) = result else { return nil }
         return SessionPrimaryMaterial(secret: secret, credential: credential)
     }
     func metadataDidRefresh(_ metadata: SecurityMetadata) {
+        for tab in tabs where tab.recovery != nil {
+            if let host = tab.host, !metadata.hosts.contains(where: { $0.matchesSSHSession(of: host) }) {
+                disconnect(tab.id)
+                tab.issue = Self.recoveryConfigurationChanged
+            }
+        }
         for tab in tabs where transientIntents[tab.id] != nil {
-            guard let host = tab.host, metadata.hosts.contains(where: { $0.matchesConnection(of: host) }) else {
+            guard let host = tab.host, metadata.hosts.contains(where: { $0.matchesSSHSession(of: host) }) else {
                 revokePrimary(tab.id); tab.driver?.cancel(); continue
             }
         }
-        for (id, value) in Array(preparedCandidates) where !metadata.hosts.contains(where: { $0.matchesConnection(of: value.0.host) }) {
+        for (id, value) in Array(preparedCandidates) where !metadata.hosts.contains(where: { $0.matchesSSHSession(of: value.0.host) }) {
             value.1.cancel(); value.0.driver.closeTab(); preparedCandidates[id] = nil
         }
     }
     private func isCurrent(_ token: SessionToken, tab: SessionTab?, host: HostConfiguration) -> Bool {
-        guard !closingAll, !terminating, let tab, tabs.contains(where: { $0 === tab }), tab.host?.id == host.id, tab.host?.connectionIdentity == host.connectionIdentity, tab.driver?.token == token else { return false }
-        return tab.isReusable
+        guard !closingAll, !terminating, let tab, tabs.contains(where: { $0 === tab }), tab.host?.id == host.id, tab.host?.sshSessionIdentity == host.sshSessionIdentity, tab.driver?.token == token else { return false }
+        return tab.isReusable && !tab.waitingToReconnect
+    }
+    private static var recoveryConfigurationChanged: AppIssue {
+        AppIssue(code: "session.recoveryConfigurationChanged", message: "主机已删除或连接设置已更改，自动重连已停止。请检查配置后手动重连。")
+    }
+
+    private func scheduleRecovery(_ tab: SessionTab, token: SessionToken, driver: any SessionDriving) {
+        guard let detail = driver.failureDetail, detail.mayRecover,
+              let host = tab.host, host.sshRecovery != .manual,
+              !closingAll, !terminating, !windowCleanupAdmissionClosed, tabCloseTasks[tab.id] == nil,
+              tab.stoppedGeneration != token.generation else { tab.clearRecovery(); return }
+        // Only a lost, previously connected generation or a pre-auth network failure
+        // during its retry chain is eligible. Never retry a failed initial dial.
+        guard tab.markedGeneration == token.generation || tab.recovery != nil else { return }
+        guard driver.canReconnect, tab.recovery?.source != token else { return }
+        guard !tab.configurationChanged, !tab.displayMetadata.isDeleted else {
+            tab.clearRecovery(); tab.issue = Self.recoveryConfigurationChanged; return
+        }
+        // A server repeatedly accepting then dropping a shell must not cause unlimited logins.
+        if (detail.connectedSeconds ?? 0) >= 60 { tab.consecutiveRetries = 0 }
+        guard tab.consecutiveRetries < reconnectDelays.count else { tab.clearRecovery(); return }
+        let plan = SessionReconnect(source: token, attempt: tab.consecutiveRetries + 1,
+                                    limit: reconnectDelays.count, deadline: .now + reconnectDelays[tab.consecutiveRetries])
+        tab.recovery = plan
+        tab.reconnectWait = Task { [weak self, weak tab] in
+            do { try await Task.sleep(until: plan.deadline, clock: .continuous) } catch { return }
+            guard let self, let tab, tab.recovery == plan, !Task.isCancelled else { return }
+            tab.reconnectWait = nil
+            self.performRecovery(tab, plan: plan)
+        }
+    }
+    private func performRecovery(_ tab: SessionTab, plan: SessionReconnect) {
+        guard mayStartRecovery(tab, plan: plan), tab.canReconnect else { tab.clearRecovery(); return }
+        tab.consecutiveRetries = plan.attempt
+        beginReconnect(tab, plan: plan)
+    }
+    private func mayStartRecovery(_ tab: SessionTab, plan: SessionReconnect) -> Bool {
+        !closingAll && !terminating && !windowCleanupAdmissionClosed && tabCloseTasks[tab.id] == nil &&
+        tabs.contains { $0 === tab } && tab.recovery == plan && tab.driver?.token == plan.source &&
+        tab.driver?.canReconnect == true && !tab.configurationChanged && !tab.displayMetadata.isDeleted
     }
     func reconnect(_ id: UUID) {
         guard !closingAll, !terminating, !windowCleanupAdmissionClosed, let tab = tabs.first(where: { $0.id == id }), tab.canReconnect else { return }
+        if tab.waitingToReconnect, let plan = tab.recovery {
+            // “Retry now” advances this attempt. Keep its host binding, remaining
+            // retries, once-only credential rules and attach-only tmux policy.
+            tab.reconnectWait?.cancel(); tab.reconnectWait = nil
+            performRecovery(tab, plan: plan); return
+        }
+        tab.clearRecovery(); tab.consecutiveRetries = 0
         guard tab.driver != nil else { prepare(tab); return }
+        beginReconnect(tab, plan: nil)
+    }
+    private func beginReconnect(_ tab: SessionTab, plan: SessionReconnect?) {
         // Keep the same driver/view, but refresh Core configuration and authorization before a new generation.
         let operation = UUID(); tab.operation = operation; tab.state = .preparing; tab.issue = nil
+        tab.newShellAfterReconnect = false
         tab.preparation = Task { [weak self, weak tab] in
             guard let self, let tab else { return }
             defer { tab.preparation = nil }
             do {
                 let (host, configuration) = try await (tab.builder ?? builder).configuration(hostID: tab.hostID)
                 guard tab.operation == operation, !Task.isCancelled else { throw TransportError.stale }
+                if let plan {
+                    guard mayStartRecovery(tab, plan: plan), let previous = tab.host, host.matchesSSHSession(of: previous),
+                          tab.configuration == configuration else {
+                        tab.clearRecovery(); tab.state = .failed(.invalidConfiguration)
+                        tab.issue = Self.recoveryConfigurationChanged; return
+                    }
+                }
                 tab.host = host; tab.title = tab.customTitle ?? host.name; tab.configuration = configuration
-                revokePrimary(id)
-                try start(tab, configuration: configuration)
-            } catch { if tab.operation == operation { tab.state = .failed(.invalidConfiguration); tab.issue = .session(error) } }
+                revokePrimary(tab.id)
+                try start(tab, configuration: configuration, automatic: plan != nil)
+            } catch {
+                if tab.operation == operation {
+                    tab.clearRecovery(); tab.state = .failed(.invalidConfiguration); tab.issue = .session(error)
+                }
+            }
         }
     }
     func disconnect(_ id: UUID) {
         guard let tab = tabs.first(where: { $0.id == id }) else { return }
+        tab.stoppedGeneration = tab.driver?.token?.generation
+        tab.clearRecovery()
         guard tab.state != .closing && tab.state != .closed else { return }
         tab.operation = UUID(); tab.preparation?.cancel()
         revokePrimary(id)
         tab.driver?.terminal.inputEnabled = false
         tab.trust = []; tab.authentication = nil; tab.dialog = nil
-        if let driver = tab.driver { driver.cancel() } else { tab.state = .disconnected(nil) }
+        if let driver = tab.driver, !driver.canReconnect { driver.cancel() } else { tab.state = .disconnected(nil) }
     }
     func closeTab(_ id: UUID) async { _ = await closeTabResult(id, deadline: .now + .seconds(2)) }
     func closeTabResult(_ id: UUID, deadline: ContinuousClock.Instant) async -> SessionCloseResult {
@@ -859,6 +997,7 @@ struct TerminalSplitState: Equatable, Sendable {
             return observation.result ?? .incomplete(.init(token: tabs.first { $0.id == id }?.driver?.token, reason: .legacyPending, drain: nil))
         }
         guard let tab = tabs.first(where: { $0.id == id }) else { return .closed }
+        tab.clearRecovery()
         tab.operation = UUID(); tab.preparation?.cancel(); revokePrimary(id)
         tab.state = .closing; tab.driver?.terminal.inputEnabled = false; tab.trust = []; tab.authentication = nil; tab.dialog = nil
         let observation = SessionCloseObservation<SessionCloseResult>()
@@ -927,7 +1066,7 @@ struct TerminalSplitState: Equatable, Sendable {
     /// call this; quit does, before its first asynchronous cleanup boundary.
     func beginTermination() {
         terminating = true; revokePreparedCandidates()
-        for tab in tabs { revokePrimary(tab.id); tab.driver?.terminal.inputEnabled = false; tab.trust = []; tab.authentication = nil; tab.dialog = nil; tab.driver?.cancel() }
+        for tab in tabs { tab.clearRecovery(); revokePrimary(tab.id); tab.driver?.terminal.inputEnabled = false; tab.trust = []; tab.authentication = nil; tab.dialog = nil; tab.driver?.cancel() }
     }
     func closeAll() async { _ = await closeAllResult(deadline: .now + .seconds(2)) }
     func closeAllResult(deadline: ContinuousClock.Instant) async -> SessionCloseBatchResult {
@@ -945,6 +1084,7 @@ struct TerminalSplitState: Equatable, Sendable {
         closingAll = true; split = nil; revokePreparedCandidates()
         let ids = tabs.map(\.id)
         for tab in tabs {
+            tab.clearRecovery()
             tab.operation = UUID(); tab.preparation?.cancel(); revokePrimary(tab.id)
             tab.state = .closing; tab.driver?.terminal.inputEnabled = false; tab.trust = []; tab.authentication = nil; tab.dialog = nil
         }
@@ -1035,7 +1175,16 @@ struct TerminalSplitState: Equatable, Sendable {
             guard let window = terminal.window else { return false }
             let alert = NSAlert(); alert.messageText = displayTitle(for: tab)
             alert.informativeText = connectionInfo(for: tab)
-            alert.addButton(withTitle: "关闭"); NativeSheetCloseRouting.register(alert); alert.beginSheetModal(for: window)
+            let name = tab.tmuxSessionName
+            alert.addButton(withTitle: "关闭")
+            if name != nil { alert.addButton(withTitle: "复制 tmux 会话名") }
+            NativeSheetCloseRouting.register(alert)
+            alert.beginSheetModal(for: window) { response in
+                if response == .alertSecondButtonReturn, let name {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(name, forType: .string)
+                }
+            }
         case .disconnect: disconnect(tab.id)
         case .reconnect: reconnect(tab.id)
         }

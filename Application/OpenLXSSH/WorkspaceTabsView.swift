@@ -618,12 +618,12 @@ private struct WorkspaceSessionTab: View {
     private enum FocusAction: Hashable { case select, close }
     private var shortStatus: String {
         switch tab.state {
-        case .preparing, .connectionPending: "连接中"
+        case .preparing, .connectionPending: tab.recovery == nil ? "连接中" : "自动重连中"
         case .awaitingTrust: "核对身份"
         case .authenticating: "等待认证"
         case .connected: "已连接"
         case .closing: "关闭中"
-        case .failed: "连接失败"
+        case .failed: tab.waitingToReconnect ? "等待重连" : "连接失败"
         default: "已断开"
         }
     }
@@ -639,7 +639,7 @@ private struct WorkspaceSessionTab: View {
         switch tab.state {
         case .connected: DesktopStyle.statusGreen
         case .preparing, .connectionPending, .awaitingTrust, .authenticating: DesktopStyle.statusAmber
-        case .failed: DesktopStyle.statusRed
+        case .failed: tab.waitingToReconnect ? DesktopStyle.statusAmber : DesktopStyle.statusRed
         default: DesktopStyle.barSecondary.opacity(0.55)
         }
     }

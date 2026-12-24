@@ -2,7 +2,8 @@ import Foundation
 import GRDB
 
 enum CoreSchema {
-    static let versions = ["v1_host_metadata", "v2_settings_and_cleanup", "v3_vault_metadata", "v4_desktop_preferences", "v5_direct_file_transfer", "v6_ask_before_file_replacement"]
+    static let versions = ["v1_host_metadata", "v2_settings_and_cleanup", "v3_vault_metadata", "v4_desktop_preferences",
+                           "v5_direct_file_transfer", "v6_ask_before_file_replacement", "v7_ssh_recovery"]
 
     static func migrate(_ queue: DatabaseQueue) throws {
         // Never silently open a database written by a newer app, and never erase on schema change.
@@ -126,6 +127,12 @@ enum CoreSchema {
             // v5 shipped autoRename as the ordinary default. Change only that prior
             // preference once; explicit overwrite/skip/ask and all other data stay intact.
             try db.execute(sql: "UPDATE settings SET fileConflictPolicy = 'ask' WHERE fileConflictPolicy = 'autoRename'")
+        }
+        migrator.registerMigration(versions[6]) { db in
+            try db.execute(sql: """
+                ALTER TABLE hosts ADD COLUMN sshRecovery TEXT NOT NULL DEFAULT 'automatic'
+                    CHECK(sshRecovery IN ('manual', 'automatic', 'tmux'))
+                """)
         }
         try migrator.migrate(queue)
     }

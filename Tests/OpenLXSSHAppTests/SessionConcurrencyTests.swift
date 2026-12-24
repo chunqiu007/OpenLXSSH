@@ -376,7 +376,7 @@ private actor R2Credentials: CredentialAccess {
     var onAuthentication: ((SessionAuthenticationPrompt) -> Void)?
     var closeCount = 0
     init(id: UUID, configuration: SSHSessionConfiguration) { self.id = id; self.configuration = configuration }
-    func connect(_ configuration: SSHSessionConfiguration, primary: SessionPrimaryAuthorization) throws -> SessionToken {
+    func connect(_ configuration: SSHSessionConfiguration, primary: SessionPrimaryAuthorization, automaticReconnect: Bool = false) throws -> SessionToken {
         token = SessionToken(sessionID: id, generation: (token?.generation ?? 0) + 1)
         state = .connectionPending; onState?(token, state); return token!
     }

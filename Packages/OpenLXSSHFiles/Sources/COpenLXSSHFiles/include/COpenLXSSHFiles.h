@@ -67,7 +67,8 @@ int rf_auth_methods(rf_connection *, const char *user, unsigned int user_len,
 /* One shell channel per private connection, independent of SFTP. Setup calls retry EAGAIN
  * with a deadline; all *_step calls are nonblocking and return LIBSSH2_ERROR_EAGAIN.
  * The serial owner MUST retain the identical write pointer/length until a non-EAGAIN result,
- * and resume a pending outbound operation before starting another outbound operation. */
+ * and resume a pending outbound operation with the same arguments (including read buffer)
+ * before starting another operation. A queued encrypted suffix delays step completion. */
 #define RF_SHELL_MAX_CHUNK 65536
 #define RF_SHELL_MAX_WRITE 32768
 #define RF_SHELL_WINDOW 262144
@@ -80,7 +81,15 @@ int rf_auth_methods(rf_connection *, const char *user, unsigned int user_len,
 int rf_shell_open(rf_connection *, rf_cancel *, double timeout);
 int rf_shell_request_pty(rf_connection *, int columns, int rows, rf_cancel *, double timeout);
 int rf_shell_start(rf_connection *, rf_cancel *, double timeout);
+/* Opt-in, fixed tmux invocation on this authenticated PTY. Only openlxssh-<32 hex> names. */
+int rf_shell_start_tmux(rf_connection *, const char *name, int attach_only, rf_cancel *, double timeout);
 int rf_shell_poll(rf_connection *, rf_cancel *);
+/* Only a connected TCP stream can survive loss of the local route. Convert a transient
+ * error to a nonblocking step before libssh2 discards packet state.
+ * The serial shell owner consumes the socket result once per nonblocking API call. */
+#define RF_SHELL_SOCKET_EOF (-1)
+int rf_tcp_can_retry_shell_error(int socket_fd, int system_error);
+int rf_shell_take_socket_error(rf_connection *); /* errno, RF_SHELL_SOCKET_EOF or 0 */
 int rf_shell_read_step(rf_connection *, char *, size_t, rf_cancel *);
 int rf_shell_write_step(rf_connection *, const char *, size_t, rf_cancel *);
 int rf_shell_resize_step(rf_connection *, int columns, int rows, rf_cancel *);

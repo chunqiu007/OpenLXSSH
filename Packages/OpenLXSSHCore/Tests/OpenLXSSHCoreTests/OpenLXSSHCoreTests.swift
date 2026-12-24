@@ -36,11 +36,34 @@ final class OpenLXSSHCoreTests: XCTestCase {
         }
     }
 
+    private func removeRecoveryMigration(_ db: Database) throws {
+        try db.execute(sql: "ALTER TABLE hosts DROP COLUMN sshRecovery")
+        try db.execute(sql: "DELETE FROM grdb_migrations WHERE identifier = 'v7_ssh_recovery'")
+    }
+
+    func testV6HostsUseOrdinaryReconnectAndRequireExplicitTmuxSelection() throws {
+        var host = sampleHost()
+        host.keepaliveInterval = 47; host.keepaliveCountMax = 5
+        try database.addHost(host)
+        try database.queue.write { try removeRecoveryMigration($0) }
+        try reopen()
+        XCTAssertEqual(try database.hosts(), [host])
+        XCTAssertEqual(host.sshRecovery, .automatic)
+        for mode in SSHRecoveryMode.allCases {
+            host.sshRecovery = mode
+            try database.updateHost(host); try reopen()
+            XCTAssertEqual(try database.host(id: host.id), host)
+        }
+        XCTAssertThrowsError(try database.queue.write { try $0.execute(sql: "UPDATE hosts SET sshRecovery = 'command'") })
+        XCTAssertEqual(try database.host(id: host.id)?.sshRecovery, .tmux)
+    }
+
     func testV4DirectTransferMigrationPreservesExistingHostAndConfiguration() throws {
         let host = sampleHost(); var settings = AppSettings()
         settings.fontSize = 19; settings.startupPage = .sftp; settings.backgroundColor = "#123456"
         try database.apply([.insertHost(host), .saveSettings(settings)])
         try database.queue.write { db in
+            try removeRecoveryMigration(db)
             try db.execute(sql: "ALTER TABLE settings DROP COLUMN fileConflictPolicy")
             try db.execute(sql: "DELETE FROM grdb_migrations WHERE identifier IN ('v5_direct_file_transfer', 'v6_ask_before_file_replacement')")
         }
@@ -64,13 +87,16 @@ final class OpenLXSSHCoreTests: XCTestCase {
             var settings = AppSettings(); settings.fileConflictPolicy = previous
             settings.fontSize = 19; settings.startupPage = .sftp; settings.backgroundColor = "#123456"
             try database.saveSettings(settings)
-            try database.queue.write { try $0.execute(sql: "DELETE FROM grdb_migrations WHERE identifier = 'v6_ask_before_file_replacement'") }
             let originalTables = try database.queue.read { db in
                 try ["hosts", "credentials", "managedKeys", "folders", "tags", "hostTags", "cleanupTickets"].map {
                     ($0, try Row.fetchAll(db, sql: "SELECT * FROM \($0) ORDER BY rowid"))
                 }
             }
             let columns = try database.queue.read { try Row.fetchAll($0, sql: "PRAGMA table_info(settings)") }
+            try database.queue.write { db in
+                try removeRecoveryMigration(db)
+                try db.execute(sql: "DELETE FROM grdb_migrations WHERE identifier = 'v6_ask_before_file_replacement'")
+            }
             try reopen()
             var expected = settings; expected.fileConflictPolicy = previous == .autoRename ? .ask : previous
             XCTAssertEqual(try database.settings(), expected)
@@ -594,13 +620,14 @@ final class OpenLXSSHCoreTests: XCTestCase {
         try reopen(); XCTAssertEqual(try database.settings(), original)
     }
 
-    /// Build the exact v3 shape by removing only v4's three added columns from a
+    /// Build the exact v3 shape by removing subsequent migrations' columns from a
     /// synthetic database. Old columns and their data are captured before re-opening.
     private func installDesktopV3Snapshot(extraSQL: String = "") throws -> (URL, [Row]) {
         var settings = AppSettings(); settings.historyLines = 3210; settings.fontSize = 17
         settings.foregroundColor = "#AABBCC"; settings.backgroundColor = "#112233"; settings.cursorColor = "#445566"
         try database.apply([.insertHost(sampleHost()), .saveSettings(settings)])
         try database.queue.write { db in
+            try removeRecoveryMigration(db)
             try db.execute(sql: "ALTER TABLE settings DROP COLUMN cursorShape; ALTER TABLE settings DROP COLUMN cursorBlink; ALTER TABLE settings DROP COLUMN startupPage; ALTER TABLE settings DROP COLUMN fileConflictPolicy;")
             try db.execute(sql: "DELETE FROM grdb_migrations WHERE identifier IN ('v4_desktop_preferences', 'v5_direct_file_transfer', 'v6_ask_before_file_replacement')")
             try db.execute(sql: extraSQL)

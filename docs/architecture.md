@@ -29,6 +29,8 @@ OpenLXSSH 是面向 Apple Silicon（arm64）与 macOS 26+ 的轻量原生 SSH / 
 
 - **事件驱动连接**：原生 SSH 直接经由 `COpenLXSSHFiles` / `libssh2` 建立 TCP 与加密会话，启用 `TCP_NODELAY` 与系统内核 TCP Keepalive（`SO_KEEPALIVE` / `TCP_KEEPALIVE` / `TCP_KEEPINTVL` / `TCP_KEEPCNT`），不开启额外辅助 SSH 通道。
 - **kqueue 调度**：`NativeShellSession` 使用独立 `dup` 描述符注册 `DispatchSourceRead` / `DispatchSourceWrite` / `DispatchSourceTimer`，实现无轮询 I/O、即时取消唤醒与关闭前完整排空；C 层 `rf_allocation` 使用 O(1) 双向链表追踪内存所有权。
+- **短暂断网时**，仅已启动的 Shell 在 TCP 仍处于 `ESTABLISHED` 时，将允许重试的系统错误交给 libssh2 的 `EAGAIN` 续写机制。单次计时器让路由恢复期间的重试逐步放缓，保留原包和已发送偏移。阻塞操作有独立的 60 秒上限，普通空闲读取不影响会话寿命。
+- **断线重连时**，`SessionController` 等旧连接释放后，在原标签发起有次数上限的重连，重新核实端点、信任与凭据授权。`SSHSessionIdentity` 将启动模式纳入终端连接快照，SFTP 仍使用原连接身份。只有明确启用 tmux 时，才在已认证的 PTY 中执行固定命令，自动重连只允许附加到原会话。详见[网络中断与 SSH 续接决策](adr/20261224-ssh-recovery.md)。
 - **终端渲染与分屏**：`NativeTerminalView` 封装 SwiftTerm，内存滚动历史有界（默认 10,000 行，上限 50,000 行），不落盘持久化终端输出。`TerminalAttachmentRegistry` 确保同一 `NativeTerminalView` 在单标签视图与左右/上下 `HSplitView`/`VSplitView` 分屏容器之间重挂载时永不重建或丢失历史。
 - **直连边界**：App 只管理最外层直连 SSH 的主机验证与认证流程；用户在远端终端中手动执行的嵌套 `ssh`、`sudo` 等交互完全留在终端流内，绝不扫描终端输出或自动投递本机凭据。
 
@@ -52,5 +54,6 @@ OpenLXSSH 是面向 Apple Silicon（arm64）与 macOS 26+ 的轻量原生 SSH / 
 
 - **单一原生产物**：`Scripts/build-app.sh` 固定锁定 SPM 依赖与 `COpenLXSSHFiles` 静态库（`libssh2` + `OpenSSL`），产出仅含 `arm64`、最低部署目标 `macOS 26.0`、启用 Hardened Runtime 的 `OpenLXSSH.app`，并将全部第三方许可证与 `NOTICE.txt` 打包进 `Contents/Resources/`。
 - **构建与打包校验**：
+  - `python3 Packages/OpenLXSSHFiles/Scripts/build-native.py` 依据锁文件校验 SDK、编译器和两份源码归档，并把静态库生成到包内。OpenSSL 以 `DESTDIR` 暂存，libssh2 使用相对源码路径，避免把本机项目路径嵌入发行包。已有旧版原生缓存的开发环境需执行一次此命令更新构建指纹。
   - `Scripts/verify-app.sh` 验证 Debug/Release 构建、Mach-O 架构与 `minos 26.0`、零非系统动态库依赖、零 `Contents/Helpers` 残留、依赖锁定哈希与许可证完整性。
   - `Scripts/package-release-candidate.py` 负责 Release 应用复制与符号剥离（`strip -x`）、元数据/二进制/许可证复核、可选 Developer ID 签名（默认离线 `--timestamp=none`）、生成带 `/Applications` 链接的 LZMA 只读 `.dmg`、执行 `hdiutil verify` 并输出 SHA-256 校验和。

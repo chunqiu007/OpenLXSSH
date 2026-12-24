@@ -51,8 +51,23 @@ def verify_existing_native():
     return manifest
 
 
+def verify_shell_output():
+    native = ROOT / '.build/native/install'
+    executable = OUT / 'shell-socket-output'
+    sanitizer = 'address,undefined' if '--shell-asan' in sys.argv else 'undefined'
+    run('shell-output-build', ['xcrun', '--sdk', 'macosx', 'clang', '-std=gnu17', '-Wall', '-Wextra', '-Werror',
+        '-fsanitize=' + sanitizer, '-fno-omit-frame-pointer', '-I', ROOT / 'Sources/COpenLXSSHFiles/include',
+        '-I', native / 'include', ROOT / 'Tests/Fixtures/ShellSocketOutput.c', native / 'lib/libssh2.a',
+        native / 'lib/libssl.a', native / 'lib/libcrypto.a', '-o', executable])
+    run('shell-output', [executable], {'UBSAN_OPTIONS': 'halt_on_error=1'})
+
+
 def main():
     manifest = verify_existing_native()
+    verify_shell_output()
+    if '--shell-output-only' in sys.argv:
+        print('Verified native hashes and shell socket output using a local socketpair.')
+        return
     (OUT / 'license-verification.json').write_text(json.dumps({'verifiedFiles': manifest['licenseSHA256'],
         'opensslVersion': manifest['dependencies']['openssl']['version'], 'remoteInteroperability': 'NOT TESTED'}, indent=2) + '\n')
     description_log = run('package-description', ['swift', 'package', '--package-path', ROOT, 'describe', '--type', 'json'])

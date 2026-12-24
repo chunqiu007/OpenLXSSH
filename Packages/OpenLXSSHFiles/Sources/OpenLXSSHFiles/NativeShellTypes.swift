@@ -13,27 +13,44 @@ public struct NativeShellSize: Equatable, Sendable {
         self.columns = Int32(columns); self.rows = Int32(rows)
     }
 }
+/// Stable for the lifetime of one terminal tab, including reconnects. Automatic recovery
+/// may only attach to an existing session, never silently create a replacement shell.
+public struct NativeTmuxSession: Sendable, Equatable {
+    public let tabID: UUID
+    public let attachOnly: Bool
+    public var name: String { "openlxssh-" + tabID.uuidString.lowercased().replacingOccurrences(of: "-", with: "") }
+    public init(tabID: UUID, attachOnly: Bool) {
+        self.tabID = tabID; self.attachOnly = attachOnly
+    }
+}
 public struct NativeShellOptions: Sendable {
     public let size: NativeShellSize
     /// Network time only; human/provider waits have a separate budget.
     public let operationTimeout: TimeInterval
+    /// Bounded writes and protocol I/O after shell startup. An idle reader has no session deadline.
+    public let shellIOTimeout: TimeInterval
+    public let tmux: NativeTmuxSession?
     public let interactionTimeout: TimeInterval
     public let authenticationTimeout: TimeInterval
     /// OS TCP path/peer detection. Nil disables it; never opens an auxiliary SSH channel.
     public let keepalive: NativeTCPKeepalivePolicy?
     public init(size: NativeShellSize, operationTimeout: TimeInterval = 10,
                 interactionTimeout: TimeInterval? = nil, authenticationTimeout: TimeInterval? = nil,
-                keepalive: NativeTCPKeepalivePolicy? = nil) throws {
+                keepalive: NativeTCPKeepalivePolicy? = nil, shellIOTimeout: TimeInterval? = nil,
+                tmux: NativeTmuxSession? = nil) throws {
         let interaction = interactionTimeout ?? min(operationTimeout, 120)
         let authentication = authenticationTimeout ?? operationTimeout
+        let shellIO = shellIOTimeout ?? operationTimeout
         guard operationTimeout.isFinite, operationTimeout > 0, operationTimeout <= 300,
+              shellIO.isFinite, shellIO > 0, shellIO <= 300,
               interaction.isFinite, interaction > 0, interaction <= 120,
               authentication.isFinite, authentication > 0, authentication <= 300 else {
             throw NativeShellError(.invalidConfiguration, operation: "authentication-budgets")
         }
         self.size = size; self.operationTimeout = operationTimeout
         self.interactionTimeout = interaction; self.authenticationTimeout = authentication
-        self.keepalive = keepalive
+        self.keepalive = keepalive; self.shellIOTimeout = shellIO
+        self.tmux = tmux
     }
 }
 /// macOS TCP keepalive controls, not an authenticated SSH application reply guarantee.
@@ -128,6 +145,11 @@ public enum NativeShellAuthenticationStage: Equatable, Sendable {
     case authenticated
     case shellReady
 }
+/// Facts from the local socket only. A TCP FIN is separate from an SSH channel EOF.
+public enum NativeShellSocketIssue: Equatable, Sendable {
+    case endOfStream
+    case systemError(Int32)
+}
 public struct NativeShellError: Error, Equatable, Sendable {
     public enum Kind: String, Sendable {
         case invalidConfiguration, resourceLimit, busy, cancelled, timeout, untrusted
@@ -136,6 +158,14 @@ public struct NativeShellError: Error, Equatable, Sendable {
     public let kind: Kind
     public let operation: String
     public let code: Int32?
+    public let socketIssue: NativeShellSocketIssue?
+    /// Other libssh2 errors (including protocol violations and an explicit SSH disconnect)
+    /// are terminal. Do not turn those into repeated logins.
+    public var isSocketInterruption: Bool {
+        if kind == .timeout { return true }
+        guard kind == .transport, let code else { return false }
+        return code == LIBSSH2_ERROR_SOCKET_RECV || code == LIBSSH2_ERROR_SOCKET_SEND || code == LIBSSH2_ERROR_SOCKET_TIMEOUT
+    }
     public let authenticationStages: [NativeShellAuthenticationStage]
     /// Pending caller-supplied/interaction tasks after bounded close drain, never secret data.
     public let pendingInteractionTasks: Int
@@ -144,8 +174,10 @@ public struct NativeShellError: Error, Equatable, Sendable {
     public let interactionDrain: NativeShellDrainHandle?
     public init(_ kind: Kind, operation: String, code: Int32? = nil,
                 stages: [NativeShellAuthenticationStage] = [], pendingInteractionTasks: Int = 0,
-                changedHostKey: ChangedHostKey? = nil, interactionDrain: NativeShellDrainHandle? = nil) {
+                changedHostKey: ChangedHostKey? = nil, interactionDrain: NativeShellDrainHandle? = nil,
+                socketIssue: NativeShellSocketIssue? = nil) {
         self.kind = kind; self.operation = operation; self.code = code; authenticationStages = stages
+        self.socketIssue = socketIssue
         self.pendingInteractionTasks = pendingInteractionTasks; self.changedHostKey = changedHostKey
         self.interactionDrain = interactionDrain
     }

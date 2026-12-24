@@ -223,6 +223,7 @@ final class VaultMetadataTests: XCTestCase {
         XCTAssertEqual(oldHost.port, 22)
         XCTAssertEqual(oldHost.keepaliveInterval, 30)
         XCTAssertEqual(oldHost.keepaliveCountMax, 3)
+        XCTAssertEqual(oldHost.sshRecovery, .automatic)
         XCTAssertNil(oldHost.folderID)
         XCTAssertNil(oldHost.lastConnectedAt)
         expect(.savingNotAuthorized) { try database.addHost(oldHost) }

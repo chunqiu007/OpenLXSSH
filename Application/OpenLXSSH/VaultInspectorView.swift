@@ -79,6 +79,7 @@ struct VaultInspectorView: View {
                     Divider()
                     DisclosureGroup("高级") {
                         VStack(alignment: .leading, spacing: 8) {
+                            DesktopKeyValueRow(label: "SSH 断线后", value: host.sshRecovery.displayName)
                             DesktopKeyValueRow(label: "TCP 空闲/重试间隔", value: host.keepaliveInterval == 0 ? "已关闭" : "\(host.keepaliveInterval) 秒")
                             DesktopKeyValueRow(label: "TCP 失败探测次数", value: "\(host.keepaliveCountMax) 次")
                             Text("系统按 TCP 保活设置判断失联。远端任务能否在断线后继续，取决于服务器。")
