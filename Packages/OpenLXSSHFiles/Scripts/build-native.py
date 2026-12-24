@@ -35,10 +35,12 @@ def main():
             raise RuntimeError(f'Missing {tool}; no tools were installed')
     if capture(['/usr/bin/uname', '-m']) != 'arm64':
         raise RuntimeError('This probe builds only on arm64 macOS')
-    sdk = capture(['xcrun', '--show-sdk-path'])
-    if capture(['xcrun', '--show-sdk-version']) != LOCK['toolchain']['sdkVersion']:
+    # Always select the macOS SDK belonging to the active Xcode. On machines with
+    # newer Command Line Tools, an implicit SDK can point at a different installation.
+    sdk = capture(['xcrun', '--sdk', 'macosx', '--show-sdk-path'])
+    if capture(['xcrun', '--sdk', 'macosx', '--show-sdk-version']) != LOCK['toolchain']['sdkVersion']:
         raise RuntimeError('SDK differs from native-inputs.json; review and repin explicitly')
-    clang = capture(['xcrun', '--find', 'clang'])
+    clang = capture(['xcrun', '--sdk', 'macosx', '--find', 'clang'])
     if capture([clang, '--version']).splitlines()[0] != LOCK['toolchain']['clangVersion']:
         raise RuntimeError('clang differs from native-inputs.json; review and repin explicitly')
     if digest(clang) != LOCK['toolchain']['clangSHA256'] or digest(Path(sdk) / 'SDKSettings.json') != LOCK['toolchain']['sdkSettingsSHA256']:
@@ -130,15 +132,21 @@ def main():
     openssl = work / ('openssl-' + LOCK['openssl']['version'])
     if digest(openssl / 'LICENSE.txt') != LOCK['openssl']['licenseSHA256']:
         raise RuntimeError('OpenSSL release license differs from the reviewed source license')
+    # OpenSSL embeds its install prefix in the static library. Stage inside the
+    # build tree, keeping the runtime path independent of the developer's home.
+    runtime_prefix = '/var/empty/openlxssh'
+    stage = work / 'openssl-stage'
     run(['perl', 'Configure', 'darwin64-arm64', 'no-shared', 'no-tests', 'no-apps',
-         'no-docs', 'no-module', 'no-dso', 'no-zlib', f'--prefix={prefix}', '--libdir=lib'],
+         'no-docs', 'no-module', 'no-dso', 'no-zlib', f'--prefix={runtime_prefix}', '--libdir=lib'],
         openssl, buildenv)
     run(['make', '-j4', 'build_libs'], openssl, buildenv)
-    run(['make', 'install_dev'], openssl, buildenv)
+    run(['make', 'install_dev', f'DESTDIR={stage}'], openssl, buildenv)
+    shutil.copytree(stage / runtime_prefix.lstrip('/'), prefix, dirs_exist_ok=True)
     ssh = work / 'libssh2-1.11.1'
     sshbuild = work / 'ssh-build'
     sshbuild.mkdir()
     sshenv = buildenv | {'CPPFLAGS': f'-I{prefix}/include',
+                         'CFLAGS': flags + f' -ffile-prefix-map={work}=.',
                          'LDFLAGS': flags + f' -L{prefix}/lib',
                          'PKG_CONFIG': '/usr/bin/false'}
     run([ssh / 'configure', '--host=aarch64-apple-darwin', f'--prefix={prefix}',
@@ -201,6 +209,8 @@ def main():
         'Not FIPS certified; source provenance and hashes are in manifest.json.\n')
     for lib in ('libssh2.a', 'libcrypto.a', 'libssl.a'):
         run(['lipo', prefix / 'lib' / lib, '-verify_arch', 'arm64'])
+        if os.fsencode(ROOT) in (prefix / 'lib' / lib).read_bytes():
+            raise RuntimeError(f'{lib} still contains an absolute project path')
     outputs = {str(path.relative_to(NATIVE)): digest(path) for path in sorted(prefix.rglob('*')) if path.is_file()}
     manifest.write_text(json.dumps({'inputs': fingerprint, 'dependencies': LOCK,
                                    'downloads': downloads,
